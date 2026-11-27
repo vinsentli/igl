@@ -235,6 +235,19 @@ VulkanSwapchain::VulkanSwapchain(VulkanContext& ctx, uint32_t width, uint32_t he
                                            0,
                                            1,
                                            IGL_FORMAT("Image View: swapchain #{}", i).c_str());
+    if (!imageView.valid()) {
+      IGL_LOG_ERROR(
+          "VulkanSwapchain: the image view of swapchain image #%u cannot be created (VkResult "
+          "%d)\n",
+          i,
+          static_cast<int>(imageView.initResult()));
+      // The views created before it were never used: destroy them now.
+      for (uint32_t j = 0; j < i; ++j) {
+        swapchainTextures_[j]->imageView_.destroyNeverSubmitted();
+      }
+      valid_ = false;
+      return;
+    }
     swapchainTextures_[i] = std::make_shared<VulkanTexture>(std::move(image), std::move(imageView));
   }
 
@@ -245,20 +258,33 @@ VulkanSwapchain::VulkanSwapchain(VulkanContext& ctx, uint32_t width, uint32_t he
                                    ctx_.getVkDevice(),
                                    false,
                                    IGL_FORMAT("Semaphore: swapchain-acquire #{}", i).c_str());
+    presentSemaphores_.emplace_back(ctx_.vf_,
+                                    ctx_.getVkDevice(),
+                                    false,
+                                    IGL_FORMAT("Semaphore: swapchain-present #{}", i).c_str());
     if (!ctx_.timelineSemaphore_) {
       // this can be removed once we switch to timeline semaphores
-      acquireFences.emplace_back(ctx_.vf_,
-                                 ctx_.getVkDevice(),
-                                 VK_FENCE_CREATE_SIGNALED_BIT,
-                                 false,
-                                 IGL_FORMAT("Fence: swapchain-acquire #{}", i).c_str());
+      acquireFences.push_back(createAcquireFence(i));
     }
   }
+}
+
+VulkanFence VulkanSwapchain::createAcquireFence(uint32_t index) const {
+  IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
+  return {ctx_.vf_,
+          ctx_.getVkDevice(),
+          VK_FENCE_CREATE_SIGNALED_BIT,
+          false,
+          IGL_FORMAT("Fence: swapchain-acquire #{}", index).c_str()};
 }
 
 VkImage VulkanSwapchain::getDepthVkImage() const {
   if (!depthTexture_) {
     lazyAllocateDepthBuffer();
+  }
+  if (!depthTexture_) {
+    return VK_NULL_HANDLE;
   }
   return depthTexture_->image.getVkImage();
 }
@@ -266,6 +292,9 @@ VkImage VulkanSwapchain::getDepthVkImage() const {
 VkImageView VulkanSwapchain::getDepthVkImageView() const {
   if (!depthTexture_) {
     lazyAllocateDepthBuffer();
+  }
+  if (!depthTexture_) {
+    return VK_NULL_HANDLE;
   }
   return depthTexture_->imageView_.getVkImageView();
 }
@@ -302,12 +331,27 @@ void VulkanSwapchain::lazyAllocateDepthBuffer() const {
                                 "Image: swapchain depth");
   auto depthImageView = depthImage.createImageView(
       VK_IMAGE_VIEW_TYPE_2D, depthFormat, aspectMask, 0, 1, 0, 1, "Image View: swapchain depth");
+  if (!depthImage.valid() || !depthImageView.valid()) {
+    IGL_LOG_ERROR(
+        "VulkanSwapchain: the depth buffer cannot be created (image VkResult %d, view VkResult "
+        "%d)\n",
+        static_cast<int>(depthImage.initResult()),
+        static_cast<int>(depthImageView.initResult()));
+    depthImageView.destroyNeverSubmitted();
+    depthImage.discardNeverSubmitted();
+    return;
+  }
 
   depthTexture_ = std::make_shared<VulkanTexture>(std::move(depthImage), std::move(depthImageView));
 }
 
 VkSemaphore VulkanSwapchain::getSemaphore() const noexcept {
   return acquireSemaphores[currentSemaphoreIndex_].vkSemaphore_;
+}
+
+VkSemaphore VulkanSwapchain::getPresentSemaphore() const noexcept {
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
+  return presentSemaphores_[currentImageIndex_].getVkSemaphore();
 }
 
 VulkanSwapchain::~VulkanSwapchain() {
@@ -320,7 +364,10 @@ VulkanSwapchain::~VulkanSwapchain() {
 
 Result VulkanSwapchain::acquireNextImage() {
   IGL_PROFILER_FUNCTION();
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
 
+  const uint32_t acquireSemaphoreIndex = currentImageIndex_;
+  uint32_t nextImageIndex = currentImageIndex_;
   VkResult acquireResult = VK_SUCCESS;
 
   if (ctx_.timelineSemaphore_) {
@@ -328,11 +375,11 @@ Result VulkanSwapchain::acquireNextImage() {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .semaphoreCount = 1,
         .pSemaphores = &ctx_.timelineSemaphore_->vkSemaphore_,
-        .pValues = &timelineWaitValues[currentImageIndex_],
+        .pValues = &timelineWaitValues[acquireSemaphoreIndex],
     };
     VK_ASSERT(ctx_.vf_.vkWaitSemaphoresKHR(ctx_.getVkDevice(), &waitInfo, UINT64_MAX));
 
-    const VkSemaphore acquireSemaphore = acquireSemaphores[currentImageIndex_].getVkSemaphore();
+    const VkSemaphore acquireSemaphore = acquireSemaphores[acquireSemaphoreIndex].getVkSemaphore();
     // Reserve the acquire wait before acquiring the image. waitSemaphore() only records the handle
     // (the GPU wait is applied at submit), so on injected-queue overflow we fail here without
     // having acquired an image or left `acquireSemaphore` signalled-but-unconsumed -- which would
@@ -348,13 +395,8 @@ Result VulkanSwapchain::acquireNextImage() {
                                                    UINT64_MAX,
                                                    acquireSemaphore,
                                                    VK_NULL_HANDLE,
-                                                   &currentImageIndex_);
+                                                   &nextImageIndex);
 
-    currentSemaphoreIndex_ =
-        currentImageIndex_; // remove `currentSemaphoreIndex_` once we switch to timeline semaphores
-                            // (use `currentImageIndex_` instead)
-
-    getNextImage_ = false;
   } else {
     // this entire branch can be removed once we switch to timeline semaphores
 
@@ -362,19 +404,17 @@ Result VulkanSwapchain::acquireNextImage() {
     //   If semaphore is not VK_NULL_HANDLE it must not have any uncompleted signal or wait
     //   operations pending
     //   (https://vulkan.lunarg.com/doc/view/1.3.275.0/windows/1.3-extensions/vkspec.html#VUID-vkAcquireNextImageKHR-semaphore-01779)
-    acquireFences[currentImageIndex_].wait();
-    acquireFences[currentImageIndex_].reset();
-
-    currentSemaphoreIndex_ = currentImageIndex_;
+    acquireFences[acquireSemaphoreIndex].wait();
+    acquireFences[acquireSemaphoreIndex].reset();
 
     // when timeout is set to UINT64_MAX, we wait until the next image has been acquired
     acquireResult =
         ctx_.vf_.vkAcquireNextImageKHR(ctx_.getVkDevice(),
                                        swapchain_,
                                        UINT64_MAX,
-                                       acquireSemaphores[currentImageIndex_].vkSemaphore_,
-                                       acquireFences[currentImageIndex_].vkFence_,
-                                       &currentImageIndex_);
+                                       acquireSemaphores[acquireSemaphoreIndex].vkSemaphore_,
+                                       acquireFences[acquireSemaphoreIndex].vkFence_,
+                                       &nextImageIndex);
   }
 
   if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -383,16 +423,22 @@ Result VulkanSwapchain::acquireNextImage() {
     IGL_LOG_INFO_ONCE(
         "vkAcquireNextImageKHR returned VK_SUBOPTIMAL_KHR. The Vulkan swapchain is no longer "
         "compatible with the surface");
-  } else {
-    if (acquireResult != VK_SUCCESS && ctx_.timelineSemaphore_) {
+  } else if (acquireResult != VK_SUCCESS) {
+    if (ctx_.timelineSemaphore_) {
       // A failed acquire (e.g. VK_ERROR_OUT_OF_DATE_KHR) does not signal the acquire semaphore, but
       // the timeline path already reserved a wait on it above. Drop that wait so the next
       // submission does not block forever on a semaphore that will never be signaled.
       ctx_.immediate_->cancelLastWaitSemaphore();
+    } else {
+      // A failed acquire leaves the reset fence unsignaled, with no pending operation to signal it.
+      acquireFences[acquireSemaphoreIndex] = createAcquireFence(acquireSemaphoreIndex);
     }
-    VK_ASSERT_RETURN(acquireResult);
+    return getResultFromVkResult(acquireResult);
   }
 
+  currentImageIndex_ = nextImageIndex;
+  currentSemaphoreIndex_ = ctx_.timelineSemaphore_ ? nextImageIndex : acquireSemaphoreIndex;
+  getNextImage_ = false;
   return Result();
 }
 
@@ -409,6 +455,8 @@ Result VulkanSwapchain::present(VkSemaphore waitSemaphore) {
       .pImageIndices = &currentImageIndex_,
   };
   const VkResult presentResult = ctx_.vf_.vkQueuePresentKHR(graphicsQueue_, &pi);
+  getNextImage_ = true;
+  frameNumber_++;
 
   if (presentResult == VK_SUBOPTIMAL_KHR) {
     IGL_LOG_INFO_ONCE(
@@ -418,10 +466,6 @@ Result VulkanSwapchain::present(VkSemaphore waitSemaphore) {
     VK_ASSERT_RETURN(presentResult);
   }
   IGL_PROFILER_ZONE_END();
-
-  // Ready to call acquireNextImage() on the next getCurrentVulkanTexture();
-  getNextImage_ = true;
-  frameNumber_++;
 
   IGL_PROFILER_FRAME(nullptr);
 

@@ -101,6 +101,10 @@
 
 namespace igl::vulkan {
 
+namespace util {
+struct SpvModuleInfo;
+} // namespace util
+
 // The color definitions below are used by debugging utility functions, such as the ones provided by
 // VK_EXT_debug_utils
 #define K_COLOR_GENERATE_MIPMAPS igl::Color(1.f, 0.75f, 0.f)
@@ -128,8 +132,8 @@ struct VulkanContextConfig {
   bool enableMultiviewPerViewViewports = false;
   bool enableDynamicVertexBufferStride = false;
 
-  ColorSpace swapChainColorSpace = igl::ColorSpace::SRGBNonlinear;
-  TextureFormat requestedSwapChainTextureFormat = igl::TextureFormat::RGBA_UNorm8;
+  ColorSpace swapChainColorSpace = ColorSpace::SRGBNonlinear;
+  TextureFormat requestedSwapChainTextureFormat = TextureFormat::RGBA_UNorm8;
 
   // the number of resources to support BufferAPIHintBits::Ring
   uint32_t maxResourceCount = 3u;
@@ -137,6 +141,12 @@ struct VulkanContextConfig {
   // owned by the application - should be alive until initContext() returns
   const void* pipelineCacheData = nullptr;
   size_t pipelineCacheDataSize = 0;
+
+  // Every submission on the IGL queues waits on a binary semaphore signaled by the previous
+  // submission. When false, each command buffer begins with a full pipeline barrier instead, which
+  // gives the same ordering on a single queue without the per-submission semaphores. Submissions
+  // that carry injected wait semaphores keep chaining to the next submission either way.
+  bool chainSubmitsWithSemaphores = true;
 
   // This enables fences generated at the end of submission to be exported to the client.
   // The client can then use the SubmitHandle to wait for the completion of the GPU work.
@@ -180,10 +190,27 @@ struct VulkanSampler final {
 
 static_assert(std::is_trivially_copyable_v<VulkanSampler>);
 
+/// @brief The layout of the images that fragment shaders read as input attachments. It is the
+/// layout of the input attachment references of a render pass and of the descriptors that read
+/// them.
+constexpr VkImageLayout kInputAttachmentImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
 // The functions below are convenience functions used to convert to and from Vulkan values to IGL
 // values
 
 Result getResultFromVkResult(VkResult result);
+
+inline Result checkVulkanApiVersion(uint32_t apiVersion) {
+  if (apiVersion >= VK_API_VERSION_1_1) {
+    return Result();
+  }
+  return Result(Result::Code::Unsupported,
+                IGL_FORMAT("Vulkan 1.1 or newer is required (found {}.{}.{})",
+                           VK_API_VERSION_MAJOR(apiVersion),
+                           VK_API_VERSION_MINOR(apiVersion),
+                           VK_API_VERSION_PATCH(apiVersion)));
+}
+
 void setResultFrom(Result* IGL_NULLABLE outResult, VkResult result);
 VkFormat textureFormatToVkFormat(TextureFormat format);
 TextureFormat vkFormatToTextureFormat(VkFormat format);
@@ -232,8 +259,18 @@ void transitionToShaderReadOnly(VkCommandBuffer cmdBuf, ITexture* texture);
 
 /// @brief Overrides the layout stored in the `texture` with the one in `layout`. This function does
 /// not perform a transition, it only updates the texture's member variable that stores its current
-/// layout
+/// layout, which a reusable command buffer whose recording fails then keeps
 void overrideImageLayout(ITexture* texture, VkImageLayout layout);
+
+/// @brief Checks that the input attachments and the storage images of a shader module follow the
+/// conventions of IGL. A shader declares input attachment `i` once, as
+/// `layout(input_attachment_index = i, set = kBindPoint_StorageImages, binding =
+/// IGL_STORAGE_IMAGES_MAX + i) uniform subpassInput`, without arrays and multisampling. The storage
+/// images in that set use the bindings below IGL_STORAGE_IMAGES_MAX. Returns
+/// Result::Code::ArgumentInvalid with a message that names the offending variable and `debugName`
+/// otherwise.
+[[nodiscard]] Result validateShaderModuleBindings(const util::SpvModuleInfo& info,
+                                                  const std::string& debugName);
 
 /// @brief Ensures that all shader bindings are bound by checking the SPIR-V reflection. If the
 /// function doesn't assert at some point, the shader bindings are correct. Only for debugging.

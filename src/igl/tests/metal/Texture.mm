@@ -12,6 +12,7 @@
 #import <CoreVideo/CVPixelBuffer.h>
 #include <algorithm>
 #include <utility>
+#include <igl/metal/Buffer.h>
 #include <igl/metal/CommandBuffer.h>
 #include <igl/metal/PlatformDevice.h>
 #include <igl/metal/Texture.h>
@@ -114,7 +115,7 @@ TEST_F(TextureMTLTest, GetMipmapsCount) {
   // Wait for completion
   const CommandBufferDesc desc = {};
   const std::shared_ptr<ICommandBuffer> cmdBuf = cmdQueue_->createCommandBuffer(desc, &res);
-  id<MTLCommandBuffer> mtlCmdBuf = static_cast<igl::metal::CommandBuffer&>(*cmdBuf).get();
+  id<MTLCommandBuffer> mtlCmdBuf = static_cast<metal::CommandBuffer&>(*cmdBuf).get();
   [mtlCmdBuf commit];
   cmdBuf->waitUntilCompleted();
 
@@ -326,11 +327,11 @@ std::shared_ptr<ITexture> createCVPixelBufferTextureWithSize(TextureFormat forma
                                                              const size_t height,
                                                              const std::shared_ptr<IDevice>& device,
                                                              Result& outResult) {
-  const igl::BackendType backend = device->getBackendType();
+  const BackendType backend = device->getBackendType();
   CVPixelBufferRef pixelBuffer = nullptr;
   NSDictionary* bufferAttributes = @{
     (NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
-    (NSString*)kCVPixelBufferMetalCompatibilityKey : @(backend == igl::BackendType::Metal),
+    (NSString*)kCVPixelBufferMetalCompatibilityKey : @(backend == BackendType::Metal),
   };
 
   const CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault,
@@ -346,7 +347,7 @@ std::shared_ptr<ITexture> createCVPixelBufferTextureWithSize(TextureFormat forma
     return nullptr;
   }
 
-  auto* platformDevice = device->getPlatformDevice<igl::metal::PlatformDevice>();
+  auto* platformDevice = device->getPlatformDevice<metal::PlatformDevice>();
   std::shared_ptr<ITexture> texture =
       platformDevice->createTextureFromNativePixelBuffer(pixelBuffer, format, 0, &outResult);
   if (!outResult.isOk()) {
@@ -380,6 +381,29 @@ TEST_F(TextureMTLTest, createTextureFromNativePixelBufferWithInvalidFormat) {
   ASSERT_EQ(result.isOk(), false) << result.message.c_str();
 }
 
+TEST_F(TextureMTLTest, resetNativeTextureCacheAllowsBufferReuse) {
+  auto* platformDevice = device_->getPlatformDevice<metal::PlatformDevice>();
+  platformDevice->resetNativeTextureCache();
+  Result result;
+  @autoreleasepool {
+    auto texture =
+        createCVPixelBufferTextureWithSize(TextureFormat::BGRA_UNorm8, 64, 64, device_, result);
+    ASSERT_TRUE(result.isOk()) << result.message;
+    ASSERT_NE(texture, nullptr);
+  }
+  platformDevice->resetNativeTextureCache();
+  platformDevice->resetNativeTextureCache();
+  @autoreleasepool {
+    auto texture =
+        createCVPixelBufferTextureWithSize(TextureFormat::BGRA_UNorm8, 128, 64, device_, result);
+    ASSERT_TRUE(result.isOk()) << result.message;
+    ASSERT_NE(texture, nullptr);
+    EXPECT_EQ(texture->getDimensions().width, 128u);
+    EXPECT_EQ(texture->getDimensions().height, 64u);
+  }
+  platformDevice->resetNativeTextureCache();
+}
+
 TEST_F(TextureMTLTest, createTextureFromNativePixelBufferWithInvalidPlaneSetsError) {
   CVPixelBufferRef pixelBuffer = nullptr;
   NSDictionary* bufferAttributes = @{
@@ -395,7 +419,7 @@ TEST_F(TextureMTLTest, createTextureFromNativePixelBufferWithInvalidPlaneSetsErr
                           &pixelBuffer);
   ASSERT_EQ(pixelBufferResult, kCVReturnSuccess);
 
-  auto* platformDevice = device_->getPlatformDevice<igl::metal::PlatformDevice>();
+  auto* platformDevice = device_->getPlatformDevice<metal::PlatformDevice>();
   Result result;
   auto texture = platformDevice->createTextureFromNativePixelBuffer(
       pixelBuffer, TextureFormat::BGRA_UNorm8, 1, &result);
@@ -596,6 +620,52 @@ TEST_F(TextureMTLTest, ToTextureUsage) {
                                           MTLTextureUsageRenderTarget),
       TextureDesc::TextureUsageBits::Sampled | TextureDesc::TextureUsageBits::Storage |
           TextureDesc::TextureUsageBits::Attachment);
+}
+
+// Test memoryless attachment texture storage mode
+TEST_F(TextureMTLTest, MemorylessTextureStorageMode) {
+  Result ret;
+
+  // Create a memoryless attachment texture
+  TextureDesc memorylessDesc = TextureDesc::new2D(
+      TextureFormat::RGBA_UNorm8, 4, 4, TextureDesc::TextureUsageBits::Attachment);
+  memorylessDesc.storage = ResourceStorage::Memoryless;
+
+  auto memorylessTexture = device_->createTexture(memorylessDesc, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message.c_str();
+  ASSERT_NE(memorylessTexture, nullptr);
+
+  auto* mtlMemorylessTexture = static_cast<metal::Texture*>(memorylessTexture.get());
+  ASSERT_NE(mtlMemorylessTexture, nullptr);
+
+  // Check the storage mode
+  if (device_->hasFeature(DeviceFeatures::MemorylessAttachments)) {
+    EXPECT_EQ(mtlMemorylessTexture->get().storageMode, MTLStorageModeMemoryless);
+  } else {
+    EXPECT_EQ(mtlMemorylessTexture->get().storageMode, MTLStorageModePrivate);
+  }
+}
+
+// Test memoryless buffer storage mode
+TEST_F(TextureMTLTest, MemorylessBufferStorageMode) {
+  Result ret;
+
+  const auto memorylessBuffer =
+      device_->createBuffer(BufferDesc{.type = BufferDesc::BufferTypeBits::Uniform,
+                                       .length = 256,
+                                       .storage = ResourceStorage::Memoryless},
+                            &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message.c_str();
+  ASSERT_NE(memorylessBuffer, nullptr);
+
+  auto* mtlBuffer = static_cast<metal::Buffer*>(memorylessBuffer.get());
+
+  // Check the storage mode
+#if IGL_PLATFORM_MACOSX
+  EXPECT_EQ(mtlBuffer->get().storageMode, MTLStorageModeManaged);
+#else
+  EXPECT_EQ(mtlBuffer->get().storageMode, MTLStorageModeShared);
+#endif
 }
 
 } // namespace igl::tests

@@ -56,6 +56,8 @@ class VulkanTexture;
 struct BindingsBuffers;
 struct BindingsTextures;
 struct BindingsStorageImages;
+struct DescriptorPoolsArenas;
+struct ImageLayoutJournal;
 struct VulkanContextImpl;
 struct VulkanImageCreateInfo;
 struct VulkanImageViewCreateInfo;
@@ -65,7 +67,7 @@ struct VulkanImageViewCreateInfo;
  *  0 - global uniform/storage buffers
  *  1 - uniform/storage buffers
  *  2 - combined image samplers
- *  3 - storage images
+ *  3 - storage images and input attachments
  *  4 - bindless textures/samplers  <--  optional
  */
 // NOLINTBEGIN(readability-identifier-naming)
@@ -169,6 +171,9 @@ class VulkanContext final {
                                              VkMemoryPropertyFlags memFlags,
                                              Result* IGL_NULLABLE outResult,
                                              const char* IGL_NULLABLE debugName = nullptr) const;
+  /// Returns null (and logs) when the image or the view is invalid. A refusal destroys the passed
+  /// image and view at once (not through a deferred task) when they are valid and owned: the
+  /// caller must not have used them for any GPU work before the call.
   std::shared_ptr<VulkanTexture> createTexture(VulkanImage&& image,
                                                VulkanImageView&& imageView,
                                                const char* IGL_NULLABLE debugName) const;
@@ -191,7 +196,6 @@ class VulkanContext final {
   }
 
   Result waitIdle() const;
-  Result present() const;
 
   /// @brief Returns the index of the current resource being used.
   ///        Its range is [0, config.maxResourceCount).
@@ -199,10 +203,26 @@ class VulkanContext final {
     return syncCurrentIndex;
   }
   void syncAcquireNext() noexcept;
+  /// @brief Called after every submit. Advances the sync index and waits for the submit that last
+  /// used the new index, but only if a Ring buffer copy was read since the previous submit.
   void syncMarkSubmitted(VulkanImmediateCommands::SubmitHandle handle) noexcept;
+
+  /// @brief Records that GPU work being encoded reads the current copy of a Ring buffer. Called by
+  /// Buffer::getVkBuffer() and Buffer::gpuAddress(). The next submit is assumed to be the one that
+  /// contains this work, i.e. one command buffer reading Ring buffers is encoded at a time.
+  void markRingBufferRead() const noexcept {
+    ringBufferReadSinceSubmit = true;
+  }
 
   const VkPhysicalDeviceProperties& getVkPhysicalDeviceProperties() const {
     return vkPhysicalDeviceProperties2_.properties;
+  }
+
+  /// @brief Returns `VkQueueFamilyProperties::timestampValidBits` of the graphics queue family: the
+  /// number of meaningful bits of the timestamps that its queues write, or 0 if they cannot write
+  /// timestamps.
+  [[nodiscard]] uint32_t getGraphicsQueueTimestampValidBits() const noexcept {
+    return graphicsQueueTimestampValidBits_;
   }
 
   // Driver metadata used for vendor and driver-generation workaround gates.
@@ -224,9 +244,15 @@ class VulkanContext final {
   struct RenderPassHandle {
     VkRenderPass IGL_NULLABLE pass = VK_NULL_HANDLE;
     uint8_t index = 0;
+    // render passes that are compatible with each other (see
+    // VulkanRenderPassBuilder::compatibilityKey()) share a compatIndex
+    uint8_t compatIndex = 0;
+    uint8_t numSubpasses = 1;
   };
 
-  // render passes are owned and managed by the context
+  // render passes are owned and managed by the context. The returned handle has a null pass if the
+  // render pass cannot be created, or if there are already 256 render passes or 256 classes of
+  // compatible render passes.
   RenderPassHandle findRenderPass(const VulkanRenderPassBuilder& builder) const;
   RenderPassHandle getRenderPass(uint8_t index) const;
 
@@ -253,6 +279,29 @@ class VulkanContext final {
 
   // execute a task some time in the future after the submit handle finished processing
   void deferredTask(std::packaged_task<void()>&& task, SubmitHandle handle = SubmitHandle()) const;
+
+  /// @brief Creates descriptor pool arenas for a reusable command buffer. The descriptor sets that
+  /// its recordings bind come from them instead of the context's arenas, which recycle the
+  /// descriptor sets of every command buffer once it completes.
+  [[nodiscard]] std::shared_ptr<DescriptorPoolsArenas> createDescriptorPoolsArenas() const;
+
+  /// @brief Destroys `commandPool`, unless it is null, and the descriptor pools of `arenas`, which
+  /// recordings of a reusable command buffer use, once `lastSubmission`, the last submission that
+  /// runs one of them, completes: at once if it is empty or has completed.
+  void destroyRecordings(VkCommandPool commandPool,
+                         const std::vector<std::shared_ptr<DescriptorPoolsArenas>>& arenas,
+                         SubmitHandle lastSubmission) const;
+
+  /// @brief Keeps the layout of `image`, before a command recorded into `cmdBuf` changes it, in the
+  /// ImageLayoutJournal of the reusable command buffer that records into `cmdBuf`, unless the
+  /// journal holds a layout of `image` that no change elsewhere has replaced since, and marks it
+  /// changed elsewhere in the other journals that hold it; a null `cmdBuf` stands for a change
+  /// outside of IGL's command buffers
+  void journalImageLayout(VkCommandBuffer cmdBuf, const VulkanImage& image) const;
+
+  /// @brief Returns true if `cmdBuf` records a slot of a reusable command buffer, whose recording
+  /// runs later, and as many times as the slot runs
+  [[nodiscard]] bool isRecordingSlot(VkCommandBuffer cmdBuf) const;
 
   bool areValidationLayersEnabled() const;
 
@@ -283,12 +332,46 @@ class VulkanContext final {
 
   const VulkanFeatures& features() const noexcept;
 
+  /// @brief Returns true if images can be backed by lazily allocated (tile) memory: the device has
+  /// a lazily allocated memory type and VK_KHR_portability_subset is not enabled, because
+  /// MoltenVK may split render passes, which defeats tile memory.
+  [[nodiscard]] bool supportsLazilyAllocatedMemory() const;
+
+  /// @brief Returns true if render passes can have several subpasses that read the color
+  /// attachments of earlier subpasses as input attachments (DeviceFeatures::Subpasses): the device
+  /// can create render passes with vkCreateRenderPass2(), binds the input attachments with
+  /// descriptor sets rather than descriptor buffers, and VK_KHR_portability_subset is not enabled,
+  /// because MoltenVK may split render passes, which defeats the purpose of subpasses.
+  [[nodiscard]] bool supportsSubpasses() const;
+
+  /// @brief Returns true if render passes with subpasses can render several views
+  /// (DeviceFeatures::MultiviewSubpasses): the device supports subpasses and the multiview feature
+  /// is enabled.
+  [[nodiscard]] bool supportsMultiviewSubpasses() const;
+
+  /// @brief Returns true if command buffers can be timed with a Timer (DeviceFeatures::Timers): the
+  /// device can write timestamps with meaningful bits in the graphics queue and
+  /// VK_KHR_portability_subset is not enabled, because MoltenVK resolves every timestamp of a
+  /// command buffer to a single value taken when that command buffer completes, which always
+  /// measures an elapsed time of zero.
+  [[nodiscard]] bool supportsTimers() const;
+
+  /// @brief Returns true if command buffers can be recorded once and replayed
+  /// (PlatformDevice::supportsReusableCommandBuffers()): neither descriptor indexing nor
+  /// VK_EXT_descriptor_buffer is enabled, because the context rewrites their descriptors while a
+  /// recording could still bind them.
+  [[nodiscard]] bool supportsReusableCommandBuffers() const;
+
   [[nodiscard]] const VkSurfaceCapabilitiesKHR& getSurfaceCapabilities() const noexcept {
     return deviceSurfaceCaps_;
   }
 
   void ensureCurrentContextThread() const;
   void setCurrentContextThread();
+
+  /// @brief Returns true once a command submission or fence wait on one of this context's command
+  /// queues returned VK_ERROR_DEVICE_LOST. Device loss is permanent. Safe to call from any thread.
+  [[nodiscard]] bool isDeviceLost() const noexcept;
 
 #if defined(IGL_WITH_TRACY_GPU)
   TracyVkCtx IGL_NULLABLE tracyCtx_ = nullptr;
@@ -303,11 +386,11 @@ class VulkanContext final {
   // @fb-only
   [[nodiscard]] VkFence getVkFenceFromSubmitHandle(igl::SubmitHandle handle) const noexcept;
 
-  /// Android only for now - Creates the file descriptor for the underlying VkFence
-  /// @param handle The handle to the GPU Fence
-  /// @return The fd for the Vulkan Fence associated with the handleint
+  /// @brief Exports the fence of the submission of `handle` to a sync file descriptor (see
+  /// PlatformDevice::getFenceFdFromSubmitHandle()).
   // @fb-only
-  [[nodiscard]] int getFenceFdFromSubmitHandle(igl::SubmitHandle handle) const noexcept;
+  [[nodiscard]] int getFenceFdFromSubmitHandle(igl::SubmitHandle handle,
+                                               Result* IGL_NULLABLE outResult) const noexcept;
 
   /// @brief Timeout to use for the descriptor-set fence wait in
   /// checkAndUpdateDescriptorSets().
@@ -325,6 +408,7 @@ class VulkanContext final {
   }
 
  private:
+  Result present() const;
   void createInstance();
   VkResult checkAndUpdateDescriptorSets();
 public:
@@ -332,6 +416,10 @@ public:
 private:
   void querySurfaceCapabilities();
   void processDeferredTasks() const;
+  /// @brief Returns `arenas`, the descriptor pool arenas of a reusable command buffer, or the
+  /// context's arenas if it is null
+  [[nodiscard]] DescriptorPoolsArenas& getDescriptorPoolsArenas(
+      DescriptorPoolsArenas* IGL_NULLABLE arenas) const;
   void growBindlessDescriptorPool(uint32_t newMaxTextures, uint32_t newMaxSamplers);
   BindGroupTextureHandle createBindGroup(const BindGroupTextureDesc& desc,
                                          const IRenderPipelineState* IGL_NULLABLE
@@ -349,6 +437,7 @@ private:
   uint32_t getBindGroupUsageMask(BindGroupBufferHandle handle) const;
 
  private:
+  friend class HWDevice;
   friend class Device;
   friend class VulkanStagingDevice;
   friend class VulkanSwapchain;
@@ -360,6 +449,7 @@ private:
   std::unique_ptr<VulkanFunctionTable> tableImpl_;
 
   VkInstance IGL_NULLABLE vkInstance_ = VK_NULL_HANDLE;
+  bool loaderVersionSupported_ = false;
   VkDebugUtilsMessengerEXT IGL_NULLABLE vkDebugUtilsMessenger_ = VK_NULL_HANDLE;
   VkSurfaceKHR IGL_NULLABLE vkSurface_ = VK_NULL_HANDLE;
   VkPhysicalDevice IGL_NULLABLE vkPhysicalDevice_ = VK_NULL_HANDLE;
@@ -376,6 +466,8 @@ private:
   VkPhysicalDeviceHostImageCopyProperties vkPhysicalDeviceHostImageCopyProperties_{};
   std::vector<VkImageLayout> vkPhysicalDeviceHostImageCopyPropertiesCopySrcLayouts_;
   std::vector<VkImageLayout> vkPhysicalDeviceHostImageCopyPropertiesCopyDstLayouts_;
+
+  uint32_t graphicsQueueTimestampValidBits_ = 0;
 
   std::vector<VkFormat> deviceDepthFormats_;
   std::vector<VkSurfaceFormatKHR> deviceSurfaceFormats_;
@@ -401,6 +493,9 @@ private:
   bool useStagingForBuffers_ = true;
 
   std::unique_ptr<VulkanContextImpl> pimpl_;
+
+  // the journals of the reusable command buffers that record a slot now
+  std::vector<ImageLayoutJournal*> imageLayoutJournals_;
 
   VkPipelineCache IGL_NULLABLE pipelineCache_ = VK_NULL_HANDLE;
 
@@ -436,11 +531,19 @@ private:
   mutable std::atomic<size_t> drawCallCount_{0};
   mutable std::atomic<size_t> shaderCompilationCount_{0};
 
+  // Latched by isDeviceLost() once one of the command queues (VulkanImmediateCommands) reports a
+  // loss.
+  mutable std::atomic<bool> deviceLost_{false};
+
   // stores an index into renderPasses_
   mutable std::
       unordered_map<VulkanRenderPassBuilder, uint8_t, VulkanRenderPassBuilder::HashFunction>
           renderPassesHash_;
-  mutable std::vector<VkRenderPass> renderPasses_;
+  // maps VulkanRenderPassBuilder::compatibilityKey() to RenderPassHandle::compatIndex
+  mutable std::
+      unordered_map<VulkanRenderPassBuilder, uint8_t, VulkanRenderPassBuilder::HashFunction>
+          renderPassCompatHash_;
+  mutable std::vector<RenderPassHandle> renderPasses_;
 
   VulkanContextConfig config_;
 
@@ -450,6 +553,7 @@ private:
                               VkPipelineLayout IGL_NULLABLE layout,
                               VkPipelineBindPoint bindPoint,
                               VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+                              DescriptorPoolsArenas* IGL_NULLABLE arenas,
                               const BindingsTextures& data,
                               const VulkanDescriptorSetLayout& dsl,
                               const util::SpvModuleInfo& info) const;
@@ -458,6 +562,7 @@ private:
                              VkPipelineBindPoint bindPoint,
                              uint32_t descriptorSet,
                              VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+                             DescriptorPoolsArenas* IGL_NULLABLE arenas,
                              BindingsBuffers& data,
                              const VulkanDescriptorSetLayout& dsl,
                              const std::vector<util::BufferDescription>& info) const;
@@ -465,10 +570,11 @@ private:
                                    VkPipelineLayout IGL_NULLABLE layout,
                                    VkPipelineBindPoint bindPoint,
                                    VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+                                   DescriptorPoolsArenas* IGL_NULLABLE arenas,
                                    const BindingsStorageImages& data,
                                    const VulkanDescriptorSetLayout& dsl,
                                    const util::SpvModuleInfo& info) const;
-  void updateBindingsTexturesByDescriptorBuffer(
+  [[nodiscard]] bool updateBindingsTexturesByDescriptorBuffer(
       VkCommandBuffer IGL_NONNULL cmdBuf,
       VkPipelineLayout IGL_NULLABLE layout,
       VkPipelineBindPoint bindPoint,
@@ -476,7 +582,7 @@ private:
       const BindingsTextures& data,
       const VulkanDescriptorSetLayout& dsl,
       const util::SpvModuleInfo& info) const;
-  void updateBindingsBuffersByDescriptorBuffer(
+  [[nodiscard]] bool updateBindingsBuffersByDescriptorBuffer(
       VkCommandBuffer IGL_NONNULL cmdBuf,
       VkPipelineLayout IGL_NULLABLE layout,
       VkPipelineBindPoint bindPoint,
@@ -485,7 +591,7 @@ private:
       BindingsBuffers& data,
       const VulkanDescriptorSetLayout& dsl,
       const std::vector<util::BufferDescription>& info);
-  void updateBindingsStorageImagesByDescriptorBuffer(
+  [[nodiscard]] bool updateBindingsStorageImagesByDescriptorBuffer(
       VkCommandBuffer IGL_NONNULL cmdBuf,
       VkPipelineLayout IGL_NULLABLE layout,
       VkPipelineBindPoint bindPoint,
@@ -511,6 +617,7 @@ private:
   void* window_ = nullptr;
 
   bool supportMemoryLess_ = false;
+  mutable bool ringBufferReadSinceSubmit = false;
 
   VkPhysicalDeviceMemoryProperties memoryProperties{};
 

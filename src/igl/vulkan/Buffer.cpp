@@ -19,7 +19,7 @@
 
 namespace igl::vulkan {
 
-Buffer::Buffer(const igl::vulkan::Device& device) : device_(device) {
+Buffer::Buffer(const Device& device) : device_(device) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
 }
 
@@ -28,8 +28,8 @@ Result Buffer::create(const BufferDesc& desc) {
 
   desc_ = desc;
 
-  if (desc_.storage == igl::ResourceStorage::Invalid) {
-    desc_.storage = igl::ResourceStorage::Private;
+  if (desc_.storage == ResourceStorage::Invalid) {
+    desc_.storage = ResourceStorage::Private;
   }
 
   const VulkanContext& ctx = device_.getVulkanContext();
@@ -60,12 +60,15 @@ Result Buffer::create(const BufferDesc& desc) {
     usageFlags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
   }
   if ((desc_.type & BufferDesc::BufferTypeBits::Uniform) != 0) {
-    usageFlags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | optionalBDA;
+    // TRANSFER_DST lets ICommandBuffer::updateBuffer() write any uniform buffer, including host
+    // visible ones. Ring-buffer updates also copy from the previous allocation.
+    usageFlags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | optionalBDA;
   }
 
   if ((desc_.type & BufferDesc::BufferTypeBits::Storage) != 0) {
-    usageFlags |=
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | optionalBDA;
+    usageFlags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | optionalBDA;
   }
 
   if ((desc_.type & BufferDesc::BufferTypeBits::Indirect) != 0) {
@@ -93,7 +96,18 @@ Result Buffer::create(const BufferDesc& desc) {
                                        : IGL_FORMAT("Buffer {}{}", bufferId, subBufferName);
     buffers_[bufferIndex] =
         ctx.createBuffer(desc_.length, usageFlags, memFlags, &result, bufferName.c_str());
-    IGL_DEBUG_ASSERT(result.isOk());
+    if (!result.isOk() || buffers_[bufferIndex] == nullptr) {
+      // Nothing is half-built: the sub-buffers created so far were never used, so they are
+      // destroyed at once and the buffer has none.
+      IGL_DEBUG_ASSERT(!result.isOk(), "createBuffer() returned null with an OK result");
+      for (size_t created = 0; created < bufferIndex; ++created) {
+        buffers_[created]->discardNeverSubmitted();
+      }
+      buffers_.reset();
+      bufferPatches_.reset();
+      return result.isOk() ? Result(Result::Code::RuntimeError, "Cannot create the buffer")
+                           : result;
+    }
   }
   if (desc_.debugName.empty()) {
     ++bufferId;
@@ -229,14 +243,19 @@ Result Buffer::upload(const void* data, const BufferRange& range) {
       // update local data copy
       checked_memcpy(localData_.get() + range.offset, range.size, data, range.size);
       // use staging to upload data to device-local buffers
-      ctx.stagingDevice_->bufferSubData(*currentVulkanBuffer(),
-                                        currentUpdateRange.offset,
-                                        currentUpdateRange.size,
-                                        localData_.get() + currentUpdateRange.offset);
+      if (!ctx.stagingDevice_->bufferSubData(*currentVulkanBuffer(),
+                                             currentUpdateRange.offset,
+                                             currentUpdateRange.size,
+                                             localData_.get() + currentUpdateRange.offset)) {
+        return Result(Result::Code::RuntimeError, "Cannot upload the buffer through staging");
+      }
     }
   } else {
     // use staging to upload data to device-local buffers
-    ctx.stagingDevice_->bufferSubData(*currentVulkanBuffer(), range.offset, range.size, data);
+    if (!ctx.stagingDevice_->bufferSubData(
+            *currentVulkanBuffer(), range.offset, range.size, data)) {
+      return Result(Result::Code::RuntimeError, "Cannot upload the buffer through staging");
+    }
   }
   return Result();
 }
@@ -249,10 +268,16 @@ uint64_t Buffer::gpuAddress(size_t offset) const {
   IGL_DEBUG_ASSERT((offset & 7) == 0,
                    "Buffer offset must be 8 bytes aligned as per GLSL_EXT_buffer_reference spec.");
 
+  if (isRingBuffer_) {
+    device_.getVulkanContext().markRingBufferRead();
+  }
   return static_cast<uint64_t>(currentVulkanBuffer()->getVkDeviceAddress()) + offset;
 }
 
 VkBuffer Buffer::getVkBuffer() const {
+  if (isRingBuffer_) {
+    device_.getVulkanContext().markRingBufferRead();
+  }
   return currentVulkanBuffer()->getVkBuffer();
 }
 
@@ -289,7 +314,14 @@ void* IGL_NULLABLE Buffer::map(const BufferRange& range, Result* outResult) {
     // handle DEVICE_LOCAL buffers
     tmpBuffer_.resize(range.size);
     const VulkanContext& ctx = device_.getVulkanContext();
-    ctx.stagingDevice_->getBufferSubData(*buffer, range.offset, range.size, tmpBuffer_.data());
+    if (!ctx.stagingDevice_->getBufferSubData(
+            *buffer, range.offset, range.size, tmpBuffer_.data())) {
+      mappedRange_.size = 0;
+      Result::setResult(
+          outResult,
+          Result(Result::Code::RuntimeError, "Cannot download the buffer through staging"));
+      return nullptr;
+    }
     return tmpBuffer_.data();
   }
 

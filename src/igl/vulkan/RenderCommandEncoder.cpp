@@ -24,6 +24,17 @@
 #include <igl/vulkan/VulkanTexture.h>
 #include <igl/vulkan/util/SpvReflection.h>
 
+// The encoders of a reusable command buffer have no Tracy context, and record no GPU zone
+#if defined(IGL_WITH_TRACY_GPU)
+#define IGL_ENCODER_ZONE_GPU(name) \
+  TracyVkNamedZone(tracyCtx_, ___tracy_gpu_zone, cmdBuffer_, name, tracyCtx_ != nullptr)
+#define IGL_ENCODER_ZONE_GPU_COLOR(name, color) \
+  TracyVkNamedZoneC(tracyCtx_, ___tracy_gpu_zone, cmdBuffer_, name, color, tracyCtx_ != nullptr)
+#else
+#define IGL_ENCODER_ZONE_GPU(name)
+#define IGL_ENCODER_ZONE_GPU_COLOR(name, color)
+#endif // IGL_WITH_TRACY_GPU
+
 namespace {
 
 VkAttachmentLoadOp loadActionToVkAttachmentLoadOp(igl::LoadAction a) {
@@ -55,6 +66,21 @@ VkAttachmentStoreOp storeActionToVkAttachmentStoreOp(igl::StoreAction a) {
   return VK_ATTACHMENT_STORE_OP_DONT_CARE;
 }
 
+// Sets the layout in which the render pass leaves `texture`, after the previous layout is journaled
+// for a reusable command buffer that records into `cmdBuf`
+void setLayoutAfterRenderPass(const igl::vulkan::VulkanContext& ctx,
+                              VkCommandBuffer cmdBuf,
+                              igl::ITexture* IGL_NULLABLE texture,
+                              VkImageLayout layout) {
+  if (!texture) {
+    return;
+  }
+  const igl::vulkan::VulkanImage& image =
+      static_cast<igl::vulkan::Texture&>(*texture).getVulkanTexture().image;
+  ctx.journalImageLayout(cmdBuf, image);
+  image.imageLayout_ = layout;
+}
+
 } // namespace
 
 namespace igl::vulkan {
@@ -68,6 +94,13 @@ RenderCommandEncoder::RenderCommandEncoder(const std::shared_ptr<CommandBuffer>&
   IGL_PROFILER_FUNCTION();
   IGL_DEBUG_ASSERT(commandBuffer);
   IGL_DEBUG_ASSERT(cmdBuffer_ != VK_NULL_HANDLE);
+#if defined(IGL_WITH_TRACY_GPU)
+  // every run of a reusable command buffer would write the timestamps of its GPU zones again into
+  // queries that nothing resets
+  if (commandBuffer && !commandBuffer->isReusable()) {
+    tracyCtx_ = ctx.tracyCtx_;
+  }
+#endif
 }
 
 void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
@@ -104,8 +137,9 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
 
   VulkanRenderPassBuilder builder;
 
+  const bool isStereo = desc.mode == FramebufferMode::Stereo;
   if (desc.mode != FramebufferMode::Mono) {
-    if (desc.mode == FramebufferMode::Stereo) {
+    if (isStereo) {
       builder.setMultiviewMasks(0x00000003, 0x00000003);
     } else {
       IGL_DEBUG_ABORT("FramebufferMode::Multiview is not implemented.");
@@ -119,6 +153,7 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
     }
 
     const auto& colorTexture = static_cast<Texture&>(*attachment.texture);
+    numColorAttachments_++;
 
     // Specifically using renderPass.colorAttachments.size() in case we somehow
     // get into this loop even when renderPass.colorAttachments.empty() == true
@@ -149,7 +184,7 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
     }
     mipLevel = descColor.mipLevel;
     layer = colorLayer;
-    const auto initialLayout = descColor.loadAction == igl::LoadAction::Load
+    const auto initialLayout = descColor.loadAction == LoadAction::Load
                                    ? colorTexture.getVulkanTexture().image.imageLayout_
                                    : VK_IMAGE_LAYOUT_UNDEFINED;
     builder.addColor(textureFormatToVkFormat(colorTexture.getFormat()),
@@ -191,7 +226,7 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
                                                      .depth = descDepth.clearDepth,
                                                      .stencil = descStencil.clearStencil,
                                                  }};
-    const auto initialLayout = descDepth.loadAction == igl::LoadAction::Load
+    const auto initialLayout = descDepth.loadAction == LoadAction::Load
                                    ? depthTexture.getVulkanTexture().image.imageLayout_
                                    : VK_IMAGE_LAYOUT_UNDEFINED;
     builder.addDepthStencil(depthTexture.getVkFormat(),
@@ -225,26 +260,54 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
 
   const auto& fb = static_cast<Framebuffer&>(*framebuffer);
 
+  // CommandBuffer has validated the subpasses
+  builder.setSubpasses(renderPass.subpasses.data(),
+                       static_cast<uint32_t>(renderPass.subpasses.size()));
+
   const auto renderPassHandle = ctx_.findRenderPass(builder);
+  if (renderPassHandle.pass == VK_NULL_HANDLE) {
+    Result::setResult(
+        &outResult, Result::Code::RuntimeError, "Failed to create a Vulkan render pass");
+    return;
+  }
+
+  numSubpasses_ = renderPassHandle.numSubpasses;
+  if (numSubpasses_ > 1) {
+    std::copy_n(renderPass.subpasses.begin(), numSubpasses_, subpasses_.begin());
+  }
+  framebufferMipLevel_ = mipLevel;
+  framebufferLayer_ = layer;
+  framebufferMode_ = desc.mode;
+  if (isStereo && numSubpasses_ > 1) {
+    replay_ = std::make_unique<ReplayState>();
+    replay_->pushConstants.resize(ctx_.getVkPhysicalDeviceProperties().limits.maxPushConstantsSize);
+  }
 
   dynamicState_.renderPassIndex = renderPassHandle.index;
+  dynamicState_.subpassIndex = 0;
+  dynamicState_.multiSubpass = numSubpasses_ > 1;
+  dynamicState_.renderPassCompatIndex = renderPassHandle.compatIndex;
   dynamicState_.depthBiasEnable = false;
 
-  const VkRenderPassBeginInfo bi = fb.getRenderPassBeginInfo(
-      renderPassHandle.pass, mipLevel, layer, numClearValues, clearValues.data());
+  // The framebuffers of the render passes with subpasses are not shared with the ones of the render
+  // passes without subpasses, nor with the ones of the render passes with other subpasses
+  const uint32_t framebufferCompatKey = numSubpasses_ > 1 ? renderPassHandle.compatIndex + 1u : 0u;
+  const VkRenderPassBeginInfo bi = fb.getRenderPassBeginInfo(renderPassHandle.pass,
+                                                             mipLevel,
+                                                             layer,
+                                                             numClearValues,
+                                                             clearValues.data(),
+                                                             framebufferCompatKey);
 
   const uint32_t width = std::max(fb.getWidth() >> mipLevel, 1u);
   const uint32_t height = std::max(fb.getHeight() >> mipLevel, 1u);
-  const igl::Viewport viewport = {.x = 0.0f,
-                                  .y = 0.0f,
-                                  .width = static_cast<float>(width),
-                                  .height = static_cast<float>(height),
-                                  .minDepth = 0.0f,
-                                  .maxDepth = +1.0f};
-  const igl::ScissorRect scissor = {.x = 0, .y = 0, .width = width, .height = height};
-
-  bindViewport(viewport);
-  bindScissorRect(scissor);
+  const Viewport viewport = {.x = 0.0f,
+                             .y = 0.0f,
+                             .width = static_cast<float>(width),
+                             .height = static_cast<float>(height),
+                             .minDepth = 0.0f,
+                             .maxDepth = +1.0f};
+  const ScissorRect scissor = {.x = 0, .y = 0, .width = width, .height = height};
 
   const VkResult vkResult = ctx_.checkAndUpdateDescriptorSets();
   if (vkResult != VK_SUCCESS) {
@@ -263,9 +326,26 @@ void RenderCommandEncoder::initialize(const RenderPassDesc& renderPass,
     }
   }
 
-  ctx_.vf_.vkCmdBeginRenderPass(cmdBuffer_, &bi, VK_SUBPASS_CONTENTS_INLINE);
+  if (numSubpasses_ > 1) {
+    bindSubpassInputAttachments();
+  }
+
+  // A reusable command buffer that runs from another command buffer records the commands of the
+  // render pass into a secondary command buffer
+  cmdBuffer_ = static_cast<CommandBuffer&>(getCommandBuffer()).beginRenderPass(bi);
+  if (cmdBuffer_ == VK_NULL_HANDLE) {
+    Result::setResult(&outResult,
+                      Result::Code::RuntimeError,
+                      "Failed to record the render pass into a secondary command buffer");
+    return;
+  }
+  binder_.cmdBuffer_ = cmdBuffer_;
 
   isEncoding_ = true;
+
+  // A multiview render pass leaves the dynamic state undefined when it begins
+  bindViewport(viewport);
+  bindScissorRect(scissor);
 
   Result::setOk(&outResult);
 }
@@ -300,7 +380,21 @@ void RenderCommandEncoder::endEncoding() {
 
   isEncoding_ = false;
 
-  ctx_.vf_.vkCmdEndRenderPass(cmdBuffer_);
+  IGL_DEBUG_ASSERT(currentSubpass_ + 1 == numSubpasses_,
+                   "nextSubpass() must be called RenderPassDesc::subpasses.size() - 1 times before "
+                   "endEncoding()");
+  // VUID-vkCmdEndRenderPass-None-00910: the last subpass must be the current one
+  while (currentSubpass_ + 1 < numSubpasses_) {
+    ctx_.vf_.vkCmdNextSubpass(cmdBuffer_, VK_SUBPASS_CONTENTS_INLINE);
+    ++currentSubpass_;
+  }
+
+  cmdBuffer_ = static_cast<CommandBuffer&>(getCommandBuffer()).endRenderPass();
+  if (cmdBuffer_ == VK_NULL_HANDLE) {
+    // the reusable command buffer does not run the slot whose recording failed
+    dependencies_ = {};
+    return;
+  }
 
   for (ITexture* IGL_NULLABLE tex : dependencies_.textures) {
     // TODO: at some point we might want to know in which layout a dependent texture wants to be. We
@@ -311,7 +405,7 @@ void RenderCommandEncoder::endEncoding() {
 
     // Retrieve the VulkanImage to check its usage
     const auto& vkTex = static_cast<Texture&>(*tex);
-    const igl::vulkan::VulkanImage& img = vkTex.getVulkanTexture().image;
+    const VulkanImage& img = vkTex.getVulkanTexture().image;
 
     if (tex->getProperties().isDepthOrStencil()) {
       // If the texture has not been marked as a depth/stencil attachment
@@ -336,18 +430,26 @@ void RenderCommandEncoder::endEncoding() {
   for (const auto& attachment : desc.colorAttachments) {
     // the image layouts of color attachments must match the final layout of the render pass, which
     // is always VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL (check VulkanRenderPassBuilder.cpp)
-    overrideImageLayout(attachment.texture.get(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    overrideImageLayout(attachment.resolveTexture.get(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    setLayoutAfterRenderPass(
+        ctx_, cmdBuffer_, attachment.texture.get(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    setLayoutAfterRenderPass(ctx_,
+                             cmdBuffer_,
+                             attachment.resolveTexture.get(),
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     transitionToShaderReadOnly(cmdBuffer_, attachment.texture.get());
     transitionToShaderReadOnly(cmdBuffer_, attachment.resolveTexture.get());
   }
 
   // this must match the final layout of the render pass, which is always
   // VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL (check VulkanRenderPassBuilder.cpp)
-  overrideImageLayout(desc.depthAttachment.texture.get(),
-                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-  overrideImageLayout(desc.depthAttachment.resolveTexture.get(),
-                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+  setLayoutAfterRenderPass(ctx_,
+                           cmdBuffer_,
+                           desc.depthAttachment.texture.get(),
+                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+  setLayoutAfterRenderPass(ctx_,
+                           cmdBuffer_,
+                           desc.depthAttachment.resolveTexture.get(),
+                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
   transitionToShaderReadOnly(cmdBuffer_, desc.depthAttachment.texture.get());
   transitionToShaderReadOnly(cmdBuffer_, desc.depthAttachment.resolveTexture.get());
 
@@ -358,16 +460,211 @@ void RenderCommandEncoder::endEncoding() {
   }
 
 #if defined(IGL_WITH_TRACY_GPU)
-  TracyVkCollect(ctx_.tracyCtx_, cmdBuffer_);
+  if (tracyCtx_) {
+    TracyVkCollect(tracyCtx_, cmdBuffer_);
+  }
 #endif
 }
 
-void RenderCommandEncoder::pushDebugGroupLabel(const char* label, const igl::Color& color) const {
+void RenderCommandEncoder::nextSubpass() {
+  IGL_PROFILER_FUNCTION();
+
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
+
+  if (!IGL_DEBUG_VERIFY(isEncoding_)) {
+    return;
+  }
+  if (currentSubpass_ + 1 >= numSubpasses_) {
+    IGL_DEBUG_ABORT(
+        "nextSubpass() was called more than RenderPassDesc::subpasses.size() - 1 times");
+    return;
+  }
+
+#if IGL_VULKAN_PRINT_COMMANDS
+  IGL_LOG_INFO("%p vkCmdNextSubpass(%u)\n", cmdBuffer_, currentSubpass_ + 1);
+#endif // IGL_VULKAN_PRINT_COMMANDS
+  ctx_.vf_.vkCmdNextSubpass(cmdBuffer_, VK_SUBPASS_CONTENTS_INLINE);
+
+  ++currentSubpass_;
+  dynamicState_.subpassIndex = currentSubpass_ & 0x3u;
+  if (replay_) {
+    invalidateStateForSubpass();
+  } else {
+    // the next draw call gets the pipeline for the new subpass from the render pipeline state, and
+    // binds it. The descriptor sets that are bound stay valid, because the shaders do not change.
+    binder_.invalidateBoundPipeline();
+  }
+  bindSubpassInputAttachments();
+}
+
+void RenderCommandEncoder::invalidateStateForSubpass() {
+  IGL_PROFILER_FUNCTION();
+
+  const uint32_t dirtyFlags = binder_.isDirtyFlags_;
+  binder_.invalidateAll();
+
+  // A bind group keeps providing its descriptor set, unless the binder wrote the descriptor set
+  // of its type after the bind group was bound. Then the binder is the one that provides it.
+  if (replay_->boundTextureGroup.dset != VK_NULL_HANDLE) {
+    if ((dirtyFlags & ResourcesBinder::DirtyFlagBits_Textures) != 0) {
+      replay_->boundTextureGroup = {};
+    } else {
+      binder_.isDirtyFlags_ &= ~ResourcesBinder::DirtyFlagBits_Textures;
+    }
+  }
+  if (replay_->boundBufferGroup.dset != VK_NULL_HANDLE) {
+    if ((dirtyFlags & ResourcesBinder::DirtyFlagBits_Buffers) != 0) {
+      replay_->boundBufferGroup = {};
+    } else {
+      binder_.isDirtyFlags_ &= ~ResourcesBinder::DirtyFlagBits_Buffers;
+    }
+  }
+
+  replay_->replayedPushConstantStages = 0;
+  isReplayPending_ = true;
+}
+
+void RenderCommandEncoder::replayState() {
+  IGL_PROFILER_FUNCTION();
+
+  const ReplayState& state = *replay_;
+
+  ctx_.vf_.vkCmdSetViewport(cmdBuffer_, 0, 1, &state.viewport);
+  ctx_.vf_.vkCmdSetScissor(cmdBuffer_, 0, 1, &state.scissor);
+  if (state.hasDepthBias) {
+    ctx_.vf_.vkCmdSetDepthBias(
+        cmdBuffer_, state.depthBias, state.depthBiasClamp, state.depthBiasSlopeFactor);
+  }
+  if (state.hasBlendConstants) {
+    ctx_.vf_.vkCmdSetBlendConstants(cmdBuffer_, state.blendConstants.data());
+  }
+  if (state.hasStencilMasks) {
+    constexpr std::array<VkStencilFaceFlagBits, 2> kFaces = {VK_STENCIL_FACE_FRONT_BIT,
+                                                             VK_STENCIL_FACE_BACK_BIT};
+    for (size_t i = 0; i != kFaces.size(); ++i) {
+      ctx_.vf_.vkCmdSetStencilCompareMask(cmdBuffer_, kFaces[i], state.stencilCompareMasks[i]);
+      ctx_.vf_.vkCmdSetStencilWriteMask(cmdBuffer_, kFaces[i], state.stencilWriteMasks[i]);
+    }
+  }
+  if (state.hasStencilReference) {
+    ctx_.vf_.vkCmdSetStencilReference(
+        cmdBuffer_, VK_STENCIL_FACE_FRONT_BIT | VK_STENCIL_FACE_BACK_BIT, state.stencilReference);
+  }
+  if (state.hasCullMode) {
+    ctx_.vf_.vkCmdSetCullMode(cmdBuffer_, state.cullMode);
+  }
+  if (state.hasFrontFace) {
+    ctx_.vf_.vkCmdSetFrontFace(cmdBuffer_, state.frontFace);
+  }
+
+  replayPushConstants();
+
+  for (uint32_t i = 0; i != IGL_BUFFER_BINDINGS_MAX; ++i) {
+    const ReplayState::VertexBuffer& vertexBuffer = state.vertexBuffers[i];
+    if (vertexBuffer.buffer == VK_NULL_HANDLE) {
+      continue;
+    }
+    if (vertexBuffer.stride == 0) {
+      ctx_.vf_.vkCmdBindVertexBuffers(cmdBuffer_, i, 1, &vertexBuffer.buffer, &vertexBuffer.offset);
+    } else {
+      ctx_.vf_.vkCmdBindVertexBuffers2(cmdBuffer_,
+                                       i,
+                                       1,
+                                       &vertexBuffer.buffer,
+                                       &vertexBuffer.offset,
+                                       &vertexBuffer.size,
+                                       &vertexBuffer.stride);
+    }
+  }
+  if (state.indexBuffer != VK_NULL_HANDLE) {
+    ctx_.vf_.vkCmdBindIndexBuffer(
+        cmdBuffer_, state.indexBuffer, state.indexBufferOffset, state.indexType);
+  }
+}
+
+void RenderCommandEncoder::replayPushConstants() {
+  IGL_PROFILER_FUNCTION();
+
+  ReplayState& state = *replay_;
+  const VkPushConstantRange& range = rps_->pushConstantRange;
+  if (range.stageFlags == 0 || range.stageFlags == state.replayedPushConstantStages) {
+    return;
+  }
+  state.replayedPushConstantStages = range.stageFlags;
+
+  // The pipeline is bound at this point, so its layout exists
+  const uint32_t pushBegin = std::max(state.pushConstantsBegin, range.offset);
+  const uint32_t pushEnd = std::min(state.pushConstantsEnd, range.offset + range.size);
+  if (pushBegin < pushEnd) {
+    ctx_.vf_.vkCmdPushConstants(cmdBuffer_,
+                                rps_->getVkPipelineLayout(),
+                                range.stageFlags,
+                                pushBegin,
+                                pushEnd - pushBegin,
+                                state.pushConstants.data() + pushBegin);
+  }
+}
+
+void RenderCommandEncoder::replayBindGroups() {
+  IGL_PROFILER_FUNCTION();
+
+  const util::SpvModuleInfo& info = rps_->getSpvModuleInfo();
+  const VkPipelineLayout layout = rps_->getVkPipelineLayout();
+
+  const ReplayState::BoundBindGroup& textureGroup = replay_->boundTextureGroup;
+  if (pendingBindGroupTexture_.empty() && textureGroup.dset != VK_NULL_HANDLE &&
+      (binder_.isDirtyFlags_ & ResourcesBinder::DirtyFlagBits_Textures) == 0) {
+    if (textureGroup.usageMask == info.usageMaskTextures) {
+      ctx_.vf_.vkCmdBindDescriptorSets(cmdBuffer_,
+                                       VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                       layout,
+                                       kBindPoint_CombinedImageSamplers,
+                                       1,
+                                       &textureGroup.dset,
+                                       0,
+                                       nullptr);
+    } else {
+      binder_.isDirtyFlags_ |= ResourcesBinder::DirtyFlagBits_Textures;
+    }
+  }
+
+  const ReplayState::BoundBindGroup& bufferGroup = replay_->boundBufferGroup;
+  if (pendingBindGroupBuffer_.empty() && bufferGroup.dset != VK_NULL_HANDLE &&
+      (binder_.isDirtyFlags_ & ResourcesBinder::DirtyFlagBits_Buffers) == 0) {
+    if (bufferGroup.usageMask == info.usageMaskBuffers) {
+      ctx_.vf_.vkCmdBindDescriptorSets(cmdBuffer_,
+                                       VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                       layout,
+                                       kBindPoint_Buffers,
+                                       1,
+                                       &bufferGroup.dset,
+                                       replay_->numBoundDynamicOffsets,
+                                       replay_->boundDynamicOffsets.data());
+    } else {
+      binder_.isDirtyFlags_ |= ResourcesBinder::DirtyFlagBits_Buffers;
+    }
+  }
+}
+
+void RenderCommandEncoder::bindSubpassInputAttachments() {
+  IGL_PROFILER_FUNCTION();
+
+  const uint32_t inputMask = subpasses_[currentSubpass_].inputAttachmentMask;
+  for (uint32_t i = 0; i != numColorAttachments_; ++i) {
+    Texture* texture = ((inputMask >> i) & 1u) != 0
+                           ? static_cast<Texture*>(framebuffer_->getColorAttachment(i).get())
+                           : nullptr;
+    binder_.bindInputAttachment(
+        i, texture, framebufferMipLevel_, framebufferLayer_, framebufferMode_);
+  }
+}
+
+void RenderCommandEncoder::pushDebugGroupLabel(const char* label, const Color& color) const {
   IGL_DEBUG_ASSERT(label && *label);
   ivkCmdBeginDebugUtilsLabel(&ctx_.vf_, cmdBuffer_, label, color.toFloatPtr());
 }
 
-void RenderCommandEncoder::insertDebugEventLabel(const char* label, const igl::Color& color) const {
+void RenderCommandEncoder::insertDebugEventLabel(const char* label, const Color& color) const {
   IGL_DEBUG_ASSERT(label && *label);
   ivkCmdInsertDebugUtilsLabel(&ctx_.vf_, cmdBuffer_, label, color.toFloatPtr());
 }
@@ -378,7 +675,7 @@ void RenderCommandEncoder::popDebugGroupLabel() const {
 
 void RenderCommandEncoder::bindViewport(const Viewport& viewport) {
   IGL_PROFILER_FUNCTION();
-  IGL_PROFILER_ZONE_GPU_VK("bindViewport()", ctx_.tracyCtx_, cmdBuffer_);
+  IGL_ENCODER_ZONE_GPU("bindViewport()");
 
   /**
     Using the negative viewport height Vulkan feature, we make the Vulkan "top-left" coordinate
@@ -397,6 +694,9 @@ void RenderCommandEncoder::bindViewport(const Viewport& viewport) {
       .maxDepth = viewport.maxDepth,
   };
   ctx_.vf_.vkCmdSetViewport(cmdBuffer_, 0, 1, &vp);
+  if (replay_) {
+    replay_->viewport = vp;
+  }
 }
 
 void RenderCommandEncoder::bindScissorRect(const ScissorRect& rect) {
@@ -405,6 +705,9 @@ void RenderCommandEncoder::bindScissorRect(const ScissorRect& rect) {
       .extent = {.width = rect.width, .height = rect.height},
   };
   ctx_.vf_.vkCmdSetScissor(cmdBuffer_, 0, 1, &scissor);
+  if (replay_) {
+    replay_->scissor = scissor;
+  }
 }
 
 void RenderCommandEncoder::bindRenderPipelineState(
@@ -421,9 +724,9 @@ void RenderCommandEncoder::bindRenderPipelineState(
 
   const RenderPipelineDesc& desc = rps_->getRenderPipelineDesc();
 
-  if (desc.shaderStages->getType() == igl::ShaderStagesType::Render) {
+  if (desc.shaderStages->getType() == ShaderStagesType::Render) {
     ensureShaderModule(desc.shaderStages->getVertexModule().get());
-  } else if (desc.shaderStages->getType() == igl::ShaderStagesType::RenderMeshShader) {
+  } else if (desc.shaderStages->getType() == ShaderStagesType::RenderMeshShader) {
     ensureShaderModule(desc.shaderStages->getMeshModule().get());
   }
   ensureShaderModule(desc.shaderStages->getFragmentModule().get());
@@ -449,8 +752,16 @@ void RenderCommandEncoder::applyPipelineRasterizationDynamicState() {
 
   if (ctx_.features().has_VK_EXT_extended_dynamic_state && ctx_.vf_.vkCmdSetCullMode) {
     const RenderPipelineDesc& desc = rps_->getRenderPipelineDesc();
-    ctx_.vf_.vkCmdSetCullMode(cmdBuffer_, cullModeToVkCullMode(desc.cullMode));
-    ctx_.vf_.vkCmdSetFrontFace(cmdBuffer_, windingModeToVkFrontFace(desc.frontFaceWinding));
+    const VkCullModeFlags cullMode = cullModeToVkCullMode(desc.cullMode);
+    const VkFrontFace frontFace = windingModeToVkFrontFace(desc.frontFaceWinding);
+    ctx_.vf_.vkCmdSetCullMode(cmdBuffer_, cullMode);
+    ctx_.vf_.vkCmdSetFrontFace(cmdBuffer_, frontFace);
+    if (replay_) {
+      replay_->hasCullMode = true;
+      replay_->cullMode = cullMode;
+      replay_->hasFrontFace = true;
+      replay_->frontFace = frontFace;
+    }
   }
 }
 
@@ -461,16 +772,15 @@ void RenderCommandEncoder::bindDepthStencilState(
   if (!IGL_DEBUG_VERIFY(depthStencilState)) {
     return;
   }
-  const igl::vulkan::DepthStencilState* state =
-      static_cast<DepthStencilState*>(depthStencilState.get());
+  const DepthStencilState* state = static_cast<DepthStencilState*>(depthStencilState.get());
 
-  const igl::DepthStencilStateDesc& desc = state->desc;
+  const DepthStencilStateDesc& desc = state->desc;
 
   dynamicState_.depthWriteEnable = desc.isDepthWriteEnabled;
   dynamicState_.setDepthCompareOp(compareFunctionToVkCompareOp(desc.compareFunction));
   dynamicState_.stencilTestEnable = false;
 
-  auto setStencilState = [this](VkStencilFaceFlagBits faceMask, const igl::StencilStateDesc& desc) {
+  auto setStencilState = [this](VkStencilFaceFlagBits faceMask, const StencilStateDesc& desc) {
     const VkStencilOp failOp = stencilOperationToVkStencilOp(desc.stencilFailureOperation);
     const VkStencilOp passOp = stencilOperationToVkStencilOp(desc.depthStencilPassOperation);
     const VkStencilOp depthFailOp = stencilOperationToVkStencilOp(desc.depthFailureOperation);
@@ -483,6 +793,12 @@ void RenderCommandEncoder::bindDepthStencilState(
         compareOp != VK_COMPARE_OP_ALWAYS;
     ctx_.vf_.vkCmdSetStencilCompareMask(cmdBuffer_, faceMask, desc.readMask);
     ctx_.vf_.vkCmdSetStencilWriteMask(cmdBuffer_, faceMask, desc.writeMask);
+    if (replay_) {
+      const size_t face = faceMask == VK_STENCIL_FACE_FRONT_BIT ? 0 : 1;
+      replay_->hasStencilMasks = true;
+      replay_->stencilCompareMasks[face] = desc.readMask;
+      replay_->stencilWriteMasks[face] = desc.writeMask;
+    }
   };
 
   setStencilState(VK_STENCIL_FACE_FRONT_BIT, desc.frontFaceStencil);
@@ -503,7 +819,7 @@ void RenderCommandEncoder::bindBuffer(uint32_t index,
                                       size_t bufferOffset,
                                       size_t bufferSize) {
   IGL_PROFILER_FUNCTION();
-  IGL_PROFILER_ZONE_GPU_VK("bindBuffer()", ctx_.tracyCtx_, cmdBuffer_);
+  IGL_ENCODER_ZONE_GPU("bindBuffer()");
 
 #if IGL_VULKAN_PRINT_COMMANDS
   IGL_LOG_INFO("%p  bindBuffer(%u, %u)\n", cmdBuffer_, index, static_cast<uint32_t>(bufferOffset));
@@ -530,7 +846,7 @@ void RenderCommandEncoder::bindVertexBuffer(uint32_t index,
                                             size_t bufferOffset,
                                             size_t attributeStride) {
   IGL_PROFILER_FUNCTION();
-  IGL_PROFILER_ZONE_GPU_VK("bindVertexBuffer()", ctx_.tracyCtx_, cmdBuffer_);
+  IGL_ENCODER_ZONE_GPU("bindVertexBuffer()");
 
 #if IGL_VULKAN_PRINT_COMMANDS
   IGL_LOG_INFO("%p  bindVertexBuffer(%u, %p, %u)\n",
@@ -554,6 +870,9 @@ void RenderCommandEncoder::bindVertexBuffer(uint32_t index,
 
   if (attributeStride == 0) {
     ctx_.vf_.vkCmdBindVertexBuffers(cmdBuffer_, index, 1, &vkBuf, &offset);
+    if (replay_ && index < replay_->vertexBuffers.size()) {
+      replay_->vertexBuffers[index] = {.buffer = vkBuf, .offset = offset};
+    }
   } else {
     if (!ctx_.vf_.vkCmdBindVertexBuffers2) {
       IGL_LOG_ERROR_ONCE(
@@ -569,6 +888,10 @@ void RenderCommandEncoder::bindVertexBuffer(uint32_t index,
     const VkDeviceSize size = buffer.getSizeInBytes() - bufferOffset;
     const VkDeviceSize stride = attributeStride;
     ctx_.vf_.vkCmdBindVertexBuffers2(cmdBuffer_, index, 1, &vkBuf, &offset, &size, &stride);
+    if (replay_ && index < replay_->vertexBuffers.size()) {
+      replay_->vertexBuffers[index] = {
+          .buffer = vkBuf, .offset = offset, .size = size, .stride = stride};
+    }
   }
 }
 
@@ -583,11 +906,11 @@ void RenderCommandEncoder::bindIndexBuffer(IBuffer& buffer,
 
   auto indexFormatToVkIndexType = [](IndexFormat fmt, bool has8BitIndices) -> VkIndexType {
     switch (fmt) {
-    case igl::IndexFormat::UInt8:
+    case IndexFormat::UInt8:
       return IGL_DEBUG_VERIFY(has8BitIndices) ? VK_INDEX_TYPE_UINT8_EXT : VK_INDEX_TYPE_UINT16;
-    case igl::IndexFormat::UInt16:
+    case IndexFormat::UInt16:
       return VK_INDEX_TYPE_UINT16;
-    case igl::IndexFormat::UInt32:
+    case IndexFormat::UInt32:
       return VK_INDEX_TYPE_UINT32;
     };
     IGL_DEBUG_ASSERT_NOT_REACHED();
@@ -598,6 +921,11 @@ void RenderCommandEncoder::bindIndexBuffer(IBuffer& buffer,
       indexFormatToVkIndexType(format, ctx_.features_.has_VK_EXT_index_type_uint8);
 
   ctx_.vf_.vkCmdBindIndexBuffer(cmdBuffer_, buf.getVkBuffer(), bufferOffset, type);
+  if (replay_) {
+    replay_->indexBuffer = buf.getVkBuffer();
+    replay_->indexBufferOffset = bufferOffset;
+    replay_->indexType = type;
+  }
 }
 
 void RenderCommandEncoder::bindBytes(size_t /*index*/,
@@ -609,7 +937,7 @@ void RenderCommandEncoder::bindBytes(size_t /*index*/,
 
 void RenderCommandEncoder::bindPushConstants(const void* data, size_t length, size_t offset) {
   IGL_PROFILER_FUNCTION();
-  IGL_PROFILER_ZONE_GPU_VK("bindPushConstants()", ctx_.tracyCtx_, cmdBuffer_);
+  IGL_ENCODER_ZONE_GPU("bindPushConstants()");
 
   IGL_DEBUG_ASSERT(length % 4 == 0); // VUID-vkCmdPushConstants-size-00369: size must be a multiple
                                      // of 4
@@ -634,6 +962,17 @@ void RenderCommandEncoder::bindPushConstants(const void* data, size_t length, si
                               static_cast<uint32_t>(offset),
                               static_cast<uint32_t>(length),
                               data);
+
+  if (replay_ && length != 0 &&
+      IGL_DEBUG_VERIFY(offset + length <= replay_->pushConstants.size())) {
+    checked_memcpy_offset(
+        replay_->pushConstants.data(), replay_->pushConstants.size(), offset, data, length);
+    const auto begin = static_cast<uint32_t>(offset);
+    const auto end = static_cast<uint32_t>(offset + length);
+    const bool isEmpty = replay_->pushConstantsBegin == replay_->pushConstantsEnd;
+    replay_->pushConstantsBegin = isEmpty ? begin : std::min(replay_->pushConstantsBegin, begin);
+    replay_->pushConstantsEnd = isEmpty ? end : std::max(replay_->pushConstantsEnd, end);
+  }
 }
 
 void RenderCommandEncoder::bindSamplerState(size_t index,
@@ -683,7 +1022,7 @@ void RenderCommandEncoder::bindTexture(size_t index, uint8_t target, ITexture* t
 }
 
 void RenderCommandEncoder::bindTexture(size_t index, ITexture* texture) {
-  bindTexture(index, igl::BindTarget::kFragment, texture);
+  bindTexture(index, BindTarget::kFragment, texture);
 }
 
 void RenderCommandEncoder::bindUniform(const UniformDesc& /*uniformDesc*/, const void* /*data*/) {
@@ -697,7 +1036,7 @@ void RenderCommandEncoder::draw(size_t vertexCount,
                                 uint32_t firstVertex,
                                 uint32_t baseInstance) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DRAW);
-  IGL_PROFILER_ZONE_GPU_COLOR_VK("draw()", ctx_.tracyCtx_, cmdBuffer_, IGL_PROFILER_COLOR_DRAW);
+  IGL_ENCODER_ZONE_GPU_COLOR("draw()", IGL_PROFILER_COLOR_DRAW);
 
   ctx_.drawCallCount_ += drawCallCountEnabled_;
 
@@ -734,8 +1073,7 @@ void RenderCommandEncoder::drawIndexed(size_t indexCount,
                                        int32_t vertexOffset,
                                        uint32_t baseInstance) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DRAW);
-  IGL_PROFILER_ZONE_GPU_COLOR_VK(
-      "drawIndexed()", ctx_.tracyCtx_, cmdBuffer_, IGL_PROFILER_COLOR_DRAW);
+  IGL_ENCODER_ZONE_GPU_COLOR("drawIndexed()", IGL_PROFILER_COLOR_DRAW);
 
   ctx_.drawCallCount_ += drawCallCountEnabled_;
 
@@ -774,8 +1112,7 @@ void RenderCommandEncoder::drawMeshTasks(const Dimensions& threadgroupsPerGrid,
                                          const Dimensions& /*threadsPerTaskThreadgroup*/,
                                          const Dimensions& /*threadsPerMeshThreadgroup*/) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DRAW);
-  IGL_PROFILER_ZONE_GPU_COLOR_VK(
-      "drawMeshTasks()", ctx_.tracyCtx_, cmdBuffer_, IGL_PROFILER_COLOR_DRAW);
+  IGL_ENCODER_ZONE_GPU_COLOR("drawMeshTasks()", IGL_PROFILER_COLOR_DRAW);
 
   if (!ctx_.features().has_VK_EXT_mesh_shader) {
     IGL_DEBUG_ASSERT(false, "Mesh shaders require VK_EXT_mesh_shader extension.");
@@ -799,8 +1136,7 @@ void RenderCommandEncoder::multiDrawIndirect(IBuffer& indirectBuffer,
                                              uint32_t drawCount,
                                              uint32_t stride) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DRAW);
-  IGL_PROFILER_ZONE_GPU_COLOR_VK(
-      "multiDrawIndirect()", ctx_.tracyCtx_, cmdBuffer_, IGL_PROFILER_COLOR_DRAW);
+  IGL_ENCODER_ZONE_GPU_COLOR("multiDrawIndirect()", IGL_PROFILER_COLOR_DRAW);
 
   IGL_DEBUG_ASSERT(rps_, "Did you forget to call bindRenderPipelineState()?");
 
@@ -812,7 +1148,7 @@ void RenderCommandEncoder::multiDrawIndirect(IBuffer& indirectBuffer,
 
   ctx_.drawCallCount_ += drawCallCountEnabled_;
 
-  const igl::vulkan::Buffer* bufIndirect = static_cast<Buffer*>(&indirectBuffer);
+  const Buffer* bufIndirect = static_cast<Buffer*>(&indirectBuffer);
 
   ctx_.vf_.vkCmdDrawIndirect(cmdBuffer_,
                              bufIndirect->getVkBuffer(),
@@ -826,8 +1162,7 @@ void RenderCommandEncoder::multiDrawIndexedIndirect(IBuffer& indirectBuffer,
                                                     uint32_t drawCount,
                                                     uint32_t stride) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DRAW);
-  IGL_PROFILER_ZONE_GPU_COLOR_VK(
-      "multiDrawIndexedIndirect()", ctx_.tracyCtx_, cmdBuffer_, IGL_PROFILER_COLOR_DRAW);
+  IGL_ENCODER_ZONE_GPU_COLOR("multiDrawIndexedIndirect()", IGL_PROFILER_COLOR_DRAW);
 
   IGL_DEBUG_ASSERT(rps_, "Did you forget to call bindRenderPipelineState()?");
 
@@ -839,7 +1174,7 @@ void RenderCommandEncoder::multiDrawIndexedIndirect(IBuffer& indirectBuffer,
 
   ctx_.drawCallCount_ += drawCallCountEnabled_;
 
-  const igl::vulkan::Buffer* bufIndirect = static_cast<Buffer*>(&indirectBuffer);
+  const Buffer* bufIndirect = static_cast<Buffer*>(&indirectBuffer);
 
   ctx_.vf_.vkCmdDrawIndexedIndirect(cmdBuffer_,
                                     bufIndirect->getVkBuffer(),
@@ -853,12 +1188,20 @@ void RenderCommandEncoder::setStencilReferenceValue(uint32_t value) {
 
   ctx_.vf_.vkCmdSetStencilReference(
       cmdBuffer_, VK_STENCIL_FACE_FRONT_BIT | VK_STENCIL_FACE_BACK_BIT, value);
+  if (replay_) {
+    replay_->hasStencilReference = true;
+    replay_->stencilReference = value;
+  }
 }
 
 void RenderCommandEncoder::setBlendColor(const Color& color) {
   IGL_PROFILER_FUNCTION();
 
   ctx_.vf_.vkCmdSetBlendConstants(cmdBuffer_, color.toFloatPtr());
+  if (replay_) {
+    replay_->hasBlendConstants = true;
+    replay_->blendConstants = {color.r, color.g, color.b, color.a};
+  }
 }
 
 void RenderCommandEncoder::setCullMode(CullMode cullMode) {
@@ -871,7 +1214,12 @@ void RenderCommandEncoder::setCullMode(CullMode cullMode) {
     return;
   }
 
-  ctx_.vf_.vkCmdSetCullMode(cmdBuffer_, cullModeToVkCullMode(cullMode));
+  const VkCullModeFlags vkCullMode = cullModeToVkCullMode(cullMode);
+  ctx_.vf_.vkCmdSetCullMode(cmdBuffer_, vkCullMode);
+  if (replay_) {
+    replay_->hasCullMode = true;
+    replay_->cullMode = vkCullMode;
+  }
 }
 
 void RenderCommandEncoder::setDepthBias(float depthBias, float slopeScale, float clamp) {
@@ -879,6 +1227,12 @@ void RenderCommandEncoder::setDepthBias(float depthBias, float slopeScale, float
 
   dynamicState_.depthBiasEnable = true;
   ctx_.vf_.vkCmdSetDepthBias(cmdBuffer_, depthBias, clamp, slopeScale);
+  if (replay_) {
+    replay_->hasDepthBias = true;
+    replay_->depthBias = depthBias;
+    replay_->depthBiasClamp = clamp;
+    replay_->depthBiasSlopeFactor = slopeScale;
+  }
 }
 
 void RenderCommandEncoder::setFrontFacingWinding(WindingMode frontFaceWinding) {
@@ -891,7 +1245,12 @@ void RenderCommandEncoder::setFrontFacingWinding(WindingMode frontFaceWinding) {
     return;
   }
 
-  ctx_.vf_.vkCmdSetFrontFace(cmdBuffer_, windingModeToVkFrontFace(frontFaceWinding));
+  const VkFrontFace vkFrontFace = windingModeToVkFrontFace(frontFaceWinding);
+  ctx_.vf_.vkCmdSetFrontFace(cmdBuffer_, vkFrontFace);
+  if (replay_) {
+    replay_->hasFrontFace = true;
+    replay_->frontFace = vkFrontFace;
+  }
 }
 
 bool RenderCommandEncoder::setDrawCallCountEnabled(bool value) {
@@ -935,8 +1294,52 @@ void RenderCommandEncoder::flushDynamicDepthStencilState() {
   }
 }
 
+#if IGL_DEBUG_ABORT_ENABLED
+void RenderCommandEncoder::validatePipelineForSubpass() const {
+  if (!rps_) {
+    return;
+  }
+
+  const char* const debugName = rps_->getRenderPipelineDesc().debugName.c_str();
+
+  const uint32_t inputMask = subpasses_[currentSubpass_].inputAttachmentMask;
+  for (const util::InputAttachmentDescription& a : rps_->getSpvModuleInfo().inputAttachments) {
+    IGL_DEBUG_ASSERT(a.inputAttachmentIndex < IGL_COLOR_ATTACHMENTS_MAX &&
+                         ((inputMask >> a.inputAttachmentIndex) & 1u) != 0,
+                     "Render pipeline state '%s' reads input attachment %u, which subpass %u does "
+                     "not read (input attachment mask: 0x%x)",
+                     debugName,
+                     a.inputAttachmentIndex,
+                     currentSubpass_,
+                     inputMask);
+  }
+
+  if (numSubpasses_ > 1) {
+    // every subpass has an entry for every color attachment, and so must the pipeline
+    const auto& colorAttachments = rps_->getRenderPipelineDesc().targetDesc.colorAttachments;
+    bool declaresExactlyTheAttachments = colorAttachments.size() >= numColorAttachments_;
+    for (size_t i = 0; i != colorAttachments.size(); ++i) {
+      const bool hasFormat = colorAttachments[i].textureFormat != TextureFormat::Invalid;
+      if (hasFormat != (i < numColorAttachments_)) {
+        declaresExactlyTheAttachments = false;
+      }
+    }
+    IGL_DEBUG_ASSERT(declaresExactlyTheAttachments,
+                     "Render pipeline state '%s' is used in a render pass with subpasses, so its "
+                     "targetDesc.colorAttachments must declare a format for each of the %u color "
+                     "attachments of the framebuffer, and for no other attachment",
+                     debugName,
+                     numColorAttachments_);
+  }
+}
+#endif // IGL_DEBUG_ABORT_ENABLED
+
 bool RenderCommandEncoder::flushDynamicState() {
   IGL_PROFILER_FUNCTION();
+
+#if IGL_DEBUG_ABORT_ENABLED
+  validatePipelineForSubpass();
+#endif // IGL_DEBUG_ABORT_ENABLED
 
   VkPipeline pipeline = rps_->getVkPipeline(dynamicState_);
   if (!pipeline) {
@@ -946,6 +1349,16 @@ bool RenderCommandEncoder::flushDynamicState() {
   binder_.bindPipeline(pipeline, &rps_->getSpvModuleInfo());
 
   flushDynamicDepthStencilState();
+
+  if (isReplayPending_) {
+    isReplayPending_ = false;
+    replayState();
+    replayBindGroups();
+  } else if (replay_ && currentSubpass_ != 0) {
+    // A pipeline bound after the first draw call of the subpass can have a layout that is not
+    // compatible for push constants with the one that the replay pushed with
+    replayPushConstants();
+  }
 
   const VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 
@@ -972,7 +1385,10 @@ bool RenderCommandEncoder::flushDynamicState() {
         cmdBuffer_, bindPoint, layout, kBindPoint_CombinedImageSamplers, 1, &dset, 0, nullptr);
     // This is necessary to support a mix of BindGroups and bindTexture() calls in the same command
     // encoder. A typical use case for that is running ImGui rendering etc.
-    binder_.isDirtyFlags_ &= ~igl::vulkan::ResourcesBinder::DirtyFlagBits_Textures;
+    binder_.isDirtyFlags_ &= ~ResourcesBinder::DirtyFlagBits_Textures;
+    if (replay_) {
+      replay_->boundTextureGroup = {.dset = dset, .usageMask = usageMaskBindGroup};
+    }
     pendingBindGroupTexture_ = {}; // reset
   }
 
@@ -1005,8 +1421,23 @@ bool RenderCommandEncoder::flushDynamicState() {
                                      dynamicOffsets_);
     // This is necessary to support a mix of BindGroups and bindBuffer() calls in the same command
     // encoder.
-    binder_.isDirtyFlags_ &= ~igl::vulkan::ResourcesBinder::DirtyFlagBits_Buffers;
+    binder_.isDirtyFlags_ &= ~ResourcesBinder::DirtyFlagBits_Buffers;
+    if (replay_) {
+      replay_->boundBufferGroup = {.dset = dset, .usageMask = usageMaskBindGroup};
+      replay_->numBoundDynamicOffsets = numDynamicOffsets_;
+      std::copy_n(dynamicOffsets_, numDynamicOffsets_, replay_->boundDynamicOffsets.begin());
+    }
     pendingBindGroupBuffer_ = {}; // reset
+  }
+
+  if (replay_) {
+    // the binder provides the descriptor sets that it writes now, instead of the bind groups
+    if ((binder_.isDirtyFlags_ & ResourcesBinder::DirtyFlagBits_Textures) != 0) {
+      replay_->boundTextureGroup = {};
+    }
+    if ((binder_.isDirtyFlags_ & ResourcesBinder::DirtyFlagBits_Buffers) != 0) {
+      replay_->boundBufferGroup = {};
+    }
   }
 
   binder_.updateBindings(rps_->getVkPipelineLayout(), *rps_);
@@ -1036,7 +1467,7 @@ void RenderCommandEncoder::ensureVertexBuffers() {
     return;
   }
 
-  const igl::vulkan::VertexInputState* vi =
+  const VertexInputState* vi =
       static_cast<VertexInputState*>(rps_->getRenderPipelineDesc().vertexInputState.get());
 
   if (!vi) {
@@ -1060,99 +1491,6 @@ void RenderCommandEncoder::ensureVertexBuffers() {
           "Did you forget to call bindBuffer() for one of your vertex input buffers?");
     }
   }
-}
-
-void RenderCommandEncoder::blitColorImage(const igl::vulkan::VulkanImage& srcImage,
-                                          const igl::vulkan::VulkanImage& destImage,
-                                          const igl::TextureRangeDesc& srcRange,
-                                          const igl::TextureRangeDesc& destRange) {
-  const VkImageSubresourceRange srcResourceRange = {
-      .aspectMask = srcImage.getImageAspectFlags(),
-      .baseMipLevel = srcRange.mipLevel,
-      .levelCount = srcRange.numMipLevels,
-      .baseArrayLayer = srcRange.layer,
-      .layerCount = srcRange.numLayers,
-  };
-  const VkImageSubresourceRange destSubresourceRange = {
-      .aspectMask = destImage.getImageAspectFlags(),
-      .baseMipLevel = destRange.mipLevel,
-      .levelCount = destRange.numMipLevels,
-      .baseArrayLayer = destRange.layer,
-      .layerCount = destRange.numLayers,
-  };
-  srcImage.transitionLayout(cmdBuffer_,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            srcResourceRange);
-
-  destImage.transitionLayout(cmdBuffer_,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             destSubresourceRange);
-
-  const std::array<VkOffset3D, 2> srcOffsets = {{
-      {.x = static_cast<int32_t>(srcRange.x), .y = static_cast<int32_t>(srcRange.y), .z = 0},
-      {.x = static_cast<int32_t>(srcRange.width + srcRange.x),
-       .y = static_cast<int32_t>(srcRange.height + srcRange.y),
-       .z = 1},
-  }};
-  const std::array<VkOffset3D, 2> dstOffsets = {{
-      {.x = static_cast<int32_t>(destRange.x), .y = static_cast<int32_t>(destRange.y), .z = 0},
-      {.x = static_cast<int32_t>(destRange.width + destRange.x),
-       .y = static_cast<int32_t>(destRange.height + destRange.y),
-       .z = 1},
-  }};
-  ivkCmdBlitImage(&ctx_.vf_,
-                  cmdBuffer_,
-                  srcImage.getVkImage(),
-                  destImage.getVkImage(),
-                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  srcOffsets.data(),
-                  dstOffsets.data(),
-                  VkImageSubresourceLayers{
-                      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                      .mipLevel = srcRange.mipLevel,
-                      .baseArrayLayer = 0,
-                      .layerCount = 1,
-                  },
-                  VkImageSubresourceLayers{
-                      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                      .mipLevel = 0,
-                      .baseArrayLayer = 0,
-                      .layerCount = 1,
-                  },
-                  VK_FILTER_LINEAR);
-
-  const bool isSampled = (destImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
-  const bool isStorage = (destImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
-  const bool isColorAttachment =
-      (destImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
-  const bool isDepthStencilAttachment =
-      (destImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
-
-  // a ternary cascade...
-  const VkImageLayout targetLayout =
-      isSampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                : (isStorage ? VK_IMAGE_LAYOUT_GENERAL
-                             : (isColorAttachment
-                                    ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                    : (isDepthStencilAttachment
-                                           ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                           : VK_IMAGE_LAYOUT_UNDEFINED)));
-
-  IGL_DEBUG_ASSERT(targetLayout != VK_IMAGE_LAYOUT_UNDEFINED, "Missing usage flags");
-
-  // 3. Transition TRANSFER_DST_OPTIMAL into `targetLayout`
-  destImage.transitionLayout(cmdBuffer_,
-                             targetLayout,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             destSubresourceRange);
-
-  destImage.imageLayout_ = targetLayout;
 }
 
 void RenderCommandEncoder::processDependencies(const Dependencies& dependencies) {
@@ -1183,7 +1521,7 @@ void RenderCommandEncoder::processDependencies(const Dependencies& dependencies)
         }
         VkPipelineStageFlags dstStageFlags =
             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        const auto* vkBuf = static_cast<const igl::vulkan::Buffer*>(buf);
+        const auto* vkBuf = static_cast<const Buffer*>(buf);
         const VkBufferUsageFlags flags = vkBuf->getBufferUsageFlags();
         if ((flags & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 ||
             (flags & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0) {

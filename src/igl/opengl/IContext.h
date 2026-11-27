@@ -83,8 +83,14 @@ class IContext {
   void blendColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
   void blendEquation(GLenum mode);
   void blendEquationSeparate(GLenum modeRGB, GLenum modeAlpha);
+  void blendEquationSeparatei(GLuint buf, GLenum modeRGB, GLenum modeAlpha);
   virtual void blendFunc(GLenum sfactor, GLenum dfactor);
   void blendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+  void blendFuncSeparatei(GLuint buf,
+                          GLenum srcRGB,
+                          GLenum dstRGB,
+                          GLenum srcAlpha,
+                          GLenum dstAlpha);
   void blitFramebuffer(GLint srcX0,
                        GLint srcY0,
                        GLint srcX1,
@@ -108,6 +114,7 @@ class IContext {
   void clearStencil(GLint s);
   GLenum clientWaitSync(GLsync IGL_NULLABLE sync, GLbitfield flags, GLuint64 timeoutNs);
   void colorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha);
+  void colorMaski(GLuint index, GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha);
   void compileShader(GLuint shader);
   void compressedTexImage2D(GLenum target,
                             GLint level,
@@ -185,6 +192,7 @@ class IContext {
   void depthRangef(GLfloat n, GLfloat f);
   void detachShader(GLuint program, GLuint shader);
   virtual void disable(GLenum cap);
+  void disablei(GLenum cap, GLuint index);
   void disableVertexAttribArray(GLuint index);
   void drawArrays(GLenum mode, GLint first, GLsizei count);
   void drawArraysIndirect(GLenum mode, const GLvoid* IGL_NULLABLE indirect);
@@ -207,6 +215,7 @@ class IContext {
                                  GLsizei drawcount,
                                  GLsizei stride);
   virtual void enable(GLenum cap);
+  void enablei(GLenum cap, GLuint index);
   void enableVertexAttribArray(GLuint index);
   GLsync IGL_NULLABLE fenceSync(GLenum condition, GLbitfield flags);
   void finish();
@@ -290,6 +299,12 @@ class IContext {
                         GLsizei* IGL_NULLABLE length,
                         GLenum* IGL_NULLABLE binaryFormat,
                         GLvoid* IGL_NULLABLE binary);
+  /// Needs InternalFeatures::InternalFormatQuery
+  void getInternalformativ(GLenum target,
+                           GLenum internalformat,
+                           GLenum pname,
+                           GLsizei bufSize,
+                           GLint* IGL_NULLABLE params) const;
   void getProgramiv(GLuint program, GLenum pname, GLint* IGL_NULLABLE params) const;
   void getProgramInterfaceiv(GLuint program,
                              GLenum programInterface,
@@ -363,6 +378,21 @@ class IContext {
                                       GLenum internalformat,
                                       GLsizei width,
                                       GLsizei height);
+  /// Like renderbufferStorageMultisample(), for a renderbuffer that is attached to a framebuffer
+  /// together with textures that use GL_EXT_multisampled_render_to_texture. That framebuffer can be
+  /// incomplete with a renderbuffer whose storage renderbufferStorageMultisample() specified.
+  void renderbufferStorageMultisampleImplicit(GLenum target,
+                                              GLsizei samples,
+                                              GLenum internalformat,
+                                              GLsizei width,
+                                              GLsizei height);
+  /// The largest number of samples that GL_EXT_multisampled_render_to_texture, or its IMG version
+  /// where that is what the context uses, accepts for any format
+  [[nodiscard]] GLint getMaxMultisampledRenderToTextureSamples();
+  /// Like getMaxMultisampledRenderToTextureSamples(), for textures and renderbuffers with
+  /// `internalFormat`. A format that cannot be multisampled gets 0. Where the context cannot
+  /// query it (before OpenGL ES 3.0), the limit for any format applies.
+  [[nodiscard]] GLint getMaxMultisampledRenderToTextureSamples(GLenum internalFormat);
   void framebufferTextureMultiview(GLenum target,
                                    GLenum attachment,
                                    GLuint texture,
@@ -616,12 +646,15 @@ class IContext {
                       std::unordered_set<std::string>& supportedExtensions);
 
   bool alwaysCheckError_ = false; // TRUE to check error after each OGL call
-  mutable GLenum lastError_ = GL_NO_ERROR;
-  mutable unsigned int callCounter_ = 0;
+  // Objects created on this context call back into it from whichever thread binds, uploads or
+  // releases them, so a context shared with a loader thread is entered from two threads at once.
+  // The bookkeeping those calls touch is therefore atomic.
+  mutable std::atomic<GLenum> lastError_{GL_NO_ERROR};
+  mutable std::atomic<unsigned int> callCounter_{0};
   std::atomic<unsigned int> drawCallCount_{0};
   std::atomic<unsigned int> shaderCompilationCount_{0};
-  int lockCount_ = 0; // used by DestructionGuard
-  int refCount_ = 0; // used by addRef/releaseRef
+  std::atomic<int> lockCount_{0}; // used by DestructionGuard
+  std::atomic<int> refCount_{0}; // used by addRef/releaseRef
   bool shouldValidateShaders_ = false;
 
   // API Logging
@@ -725,16 +758,21 @@ class IContext {
 
   PFNIGLBINDIMAGETEXTUREPROC IGL_NULLABLE bindImageTexturerProc_ = nullptr;
   PFNIGLBINDVERTEXARRAYPROC IGL_NULLABLE bindVertexArrayProc_ = nullptr;
+  PFNIGLBLENDEQUATIONSEPARATEIPROC IGL_NULLABLE blendEquationSeparateiProc_ = nullptr;
+  PFNIGLBLENDFUNCSEPARATEIPROC IGL_NULLABLE blendFuncSeparateiProc_ = nullptr;
   PFNIGLBLITFRAMEBUFFERPROC IGL_NULLABLE blitFramebufferProc_ = nullptr;
   PFNIGLCLEARDEPTHFPROC IGL_NULLABLE clearDepthfProc_ = nullptr;
   PFNIGLCLIENTWAITSYNCPROC IGL_NULLABLE clientWaitSyncProc_ = nullptr;
+  PFNIGLCOLORMASKIPROC IGL_NULLABLE colorMaskiProc_ = nullptr;
   PFNIGLCOMPRESSEDTEXIMAGE3DPROC IGL_NULLABLE compressedTexImage3DProc_ = nullptr;
   PFNIGLCOMPRESSEDTEXSUBIMAGE3DPROC IGL_NULLABLE compressedTexSubImage3DProc_ = nullptr;
   PFNIGLDEBUGMESSAGECALLBACKPROC IGL_NULLABLE debugMessageCallbackProc_ = nullptr;
   PFNIGLDEBUGMESSAGEINSERTPROC IGL_NULLABLE debugMessageInsertProc_ = nullptr;
   PFNIGLDELETESYNCPROC IGL_NULLABLE deleteSyncProc_ = nullptr;
   PFNIGLDELETEVERTEXARRAYSPROC IGL_NULLABLE deleteVertexArraysProc_ = nullptr;
+  PFNIGLDISABLEIPROC IGL_NULLABLE disableiProc_ = nullptr;
   PFNIGLDRAWBUFFERSPROC IGL_NULLABLE drawBuffersProc_ = nullptr;
+  PFNIGLENABLEIPROC IGL_NULLABLE enableiProc_ = nullptr;
   PFNIGLFENCESYNCPROC IGL_NULLABLE fenceSyncProc_ = nullptr;
   PFNIGLFRAMEBUFFERTEXTURE2DMULTISAMPLEPROC IGL_NULLABLE framebufferTexture2DMultisampleProc_ =
       nullptr;
@@ -754,6 +792,8 @@ class IContext {
   PFNIGLREADBUFFERPROC IGL_NULLABLE readBufferProc_ = nullptr;
   PFNIGLRENDERBUFFERSTORAGEMULTISAMPLEPROC IGL_NULLABLE renderbufferStorageMultisampleProc_ =
       nullptr;
+  PFNIGLRENDERBUFFERSTORAGEMULTISAMPLEPROC IGL_NULLABLE
+      renderbufferStorageMultisampleImplicitProc_ = nullptr;
   PFNIGLTEXIMAGE3DPROC IGL_NULLABLE texImage3DProc_ = nullptr;
   PFNIGLTEXSTORAGE2DPROC IGL_NULLABLE texStorage2DProc_ = nullptr;
   PFNIGLTEXSTORAGE3DPROC IGL_NULLABLE texStorage3DProc_ = nullptr;
@@ -816,14 +856,22 @@ class IContext {
 
   void getGLMajorAndMinorVersions(GLint& majorVersion, GLint& minorVersion) const;
   void getGlMajorAndMinorVersions(GLint& majorVersion, GLint& minorVersion) const;
+  /// Whether the entry points of GL_EXT_multisampled_render_to_texture that the context uses are
+  /// those of the IMG version. Like the calls that use them, this prefers the EXT version.
+  [[nodiscard]] bool usesImgMultisampledRenderToTexture() const;
   friend class DestructionGuard;
   std::vector<std::unique_ptr<RenderCommandAdapter>> renderAdapterPool_;
   std::vector<std::unique_ptr<ComputeCommandAdapter>> computeAdapterPool_;
 
   DeviceFeatureSet deviceFeatureSet_;
 
-  // For framebufferTexture2DMultisample
+  // For framebufferTexture2DMultisample and renderbufferStorageMultisampleImplicit
   GLint maxSamples_ = -1;
+  std::unordered_map<GLenum, GLint> maxSamplesByFormat_;
+  // Some drivers only take GL_FRAMEBUFFER as the target of glFramebufferTexture2DMultisampleEXT().
+  // The first call with GL_DRAW_FRAMEBUFFER or GL_READ_FRAMEBUFFER finds out which kind this is.
+  bool multisampleNeedsFramebufferTarget_ = false;
+  bool multisampleDrawTargetVerified_ = false;
   GLint maxDebugStackSize_ = -1;
   GLint debugStackSize_ = 0;
 

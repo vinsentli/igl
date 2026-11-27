@@ -55,6 +55,7 @@ std::shared_ptr<Texture> Texture::createFromResource(ID3D12Resource* resource,
   texture->numMipLevels_ = desc.numMipLevels;
   texture->samples_ = desc.numSamples;
   texture->usage_ = desc.usage;
+  texture->storage_ = desc.storage;
 
   texture->initializeStateTracking(initialState);
 
@@ -131,6 +132,7 @@ std::shared_ptr<Texture> Texture::createTextureView(std::shared_ptr<Texture> par
   view->format_ = viewFormat;
   view->type_ = desc.type;
   view->usage_ = parent->usage_;
+  view->storage_ = parent->storage_;
   view->samples_ = parent->samples_;
 
   // Calculate view dimensions based on mip level
@@ -493,7 +495,14 @@ Result Texture::upload(const TextureRangeDesc& range, const void* data, size_t b
       if (isBC7) {
         cmdList->CopyTextureRegion(&dst, range.x, range.y, range.z, &src, nullptr);
       } else {
-        D3D12_BOX srcBox = {0, 0, 0, mipWidth, mipHeight, mipDepth};
+        const D3D12_BOX srcBox = {
+            .left = 0,
+            .top = 0,
+            .front = 0,
+            .right = mipWidth,
+            .bottom = mipHeight,
+            .back = mipDepth,
+        };
         cmdList->CopyTextureRegion(&dst, range.x, range.y, range.z, &src, &srcBox);
       }
 
@@ -620,6 +629,10 @@ TextureDesc::TextureUsage Texture::getUsage() const {
   return usage_;
 }
 
+ResourceStorage Texture::getStorage() const {
+  return storage_;
+}
+
 uint32_t Texture::getSamples() const {
   return static_cast<uint32_t>(samples_);
 }
@@ -726,8 +739,8 @@ void Texture::generateMipmap(ICommandQueue& /*cmdQueue*/, const TextureRangeDesc
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = {};
   pso.pRootSignature = rootSig;
-  pso.VS = {vsBytecode.data(), vsBytecode.size()};
-  pso.PS = {psBytecode.data(), psBytecode.size()};
+  pso.VS = {.pShaderBytecode = vsBytecode.data(), .BytecodeLength = vsBytecode.size()};
+  pso.PS = {.pShaderBytecode = psBytecode.data(), .BytecodeLength = psBytecode.size()};
   pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
   pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -859,8 +872,20 @@ void Texture::generateMipmap(ICommandQueue& /*cmdQueue*/, const TextureRangeDesc
     list->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
     const UINT w = std::max<UINT>(1u, static_cast<UINT>(resourceDesc.Width >> (mip + 1)));
     const UINT h = std::max<UINT>(1u, static_cast<UINT>(resourceDesc.Height >> (mip + 1)));
-    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(w), static_cast<FLOAT>(h), 0.0f, 1.0f};
-    D3D12_RECT sc{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+    const D3D12_VIEWPORT vp = {
+        .TopLeftX = 0.0f,
+        .TopLeftY = 0.0f,
+        .Width = static_cast<FLOAT>(w),
+        .Height = static_cast<FLOAT>(h),
+        .MinDepth = 0.0f,
+        .MaxDepth = 1.0f,
+    };
+    const D3D12_RECT sc = {
+        .left = 0,
+        .top = 0,
+        .right = static_cast<LONG>(w),
+        .bottom = static_cast<LONG>(h),
+    };
     list->RSSetViewports(1, &vp);
     list->RSSetScissorRects(1, &sc);
 
@@ -872,6 +897,12 @@ void Texture::generateMipmap(ICommandQueue& /*cmdQueue*/, const TextureRangeDesc
     // const_cast needed (see above).
     const_cast<Texture*>(this)->transitionTo(
         list.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, mip + 1, 0);
+  }
+
+  // A bind inside a render pass cannot record a barrier, so with the render pass API every
+  // subresource ends up readable, including the array slices that the loop above did not touch.
+  if (iglDevice_->isRenderPassApiEnabled()) {
+    const_cast<Texture*>(this)->transitionAll(list.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
   }
 
   list->Close();
@@ -963,8 +994,8 @@ void Texture::generateMipmap(ICommandBuffer& /*cmdBuffer*/,
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = {};
   pso.pRootSignature = rootSig;
-  pso.VS = {vsBytecode.data(), vsBytecode.size()};
-  pso.PS = {psBytecode.data(), psBytecode.size()};
+  pso.VS = {.pShaderBytecode = vsBytecode.data(), .BytecodeLength = vsBytecode.size()};
+  pso.PS = {.pShaderBytecode = psBytecode.data(), .BytecodeLength = psBytecode.size()};
   pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
   pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -1089,8 +1120,20 @@ void Texture::generateMipmap(ICommandBuffer& /*cmdBuffer*/,
     list->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
     const UINT w = std::max<UINT>(1u, static_cast<UINT>(resourceDesc.Width >> (mip + 1)));
     const UINT h = std::max<UINT>(1u, static_cast<UINT>(resourceDesc.Height >> (mip + 1)));
-    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(w), static_cast<FLOAT>(h), 0.0f, 1.0f};
-    D3D12_RECT sc{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+    const D3D12_VIEWPORT vp = {
+        .TopLeftX = 0.0f,
+        .TopLeftY = 0.0f,
+        .Width = static_cast<FLOAT>(w),
+        .Height = static_cast<FLOAT>(h),
+        .MinDepth = 0.0f,
+        .MaxDepth = 1.0f,
+    };
+    const D3D12_RECT sc = {
+        .left = 0,
+        .top = 0,
+        .right = static_cast<LONG>(w),
+        .bottom = static_cast<LONG>(h),
+    };
     list->RSSetViewports(1, &vp);
     list->RSSetScissorRects(1, &sc);
     list->SetGraphicsRootDescriptorTable(0, srvGpu);
@@ -1102,6 +1145,13 @@ void Texture::generateMipmap(ICommandBuffer& /*cmdBuffer*/,
     const_cast<Texture*>(this)->transitionTo(
         list.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, mip + 1, 0);
   }
+
+  // A bind inside a render pass cannot record a barrier, so with the render pass API every
+  // subresource ends up readable, including the array slices that the loop above did not touch.
+  if (iglDevice_->isRenderPassApiEnabled()) {
+    const_cast<Texture*>(this)->transitionAll(list.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  }
+
   list->Close();
   ID3D12CommandList* lists[] = {list.Get()};
   queue_->ExecuteCommandLists(1, lists);
@@ -1351,6 +1401,17 @@ void Texture::transitionAll(ID3D12GraphicsCommandList* commandList,
 
     state = newState;
   }
+}
+
+bool Texture::hasReadState(D3D12_RESOURCE_STATES bits) const {
+  const Texture* owner = getStateOwner();
+  if (!owner || !owner->resource_.Get() || owner->subresourceStates_.empty()) {
+    return true;
+  }
+
+  return std::all_of(owner->subresourceStates_.begin(),
+                     owner->subresourceStates_.end(),
+                     [bits](D3D12_RESOURCE_STATES state) { return (state & bits) == bits; });
 }
 
 D3D12_RESOURCE_STATES Texture::getSubresourceState(uint32_t mipLevel, uint32_t layer) const {

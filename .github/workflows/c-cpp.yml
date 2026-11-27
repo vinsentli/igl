@@ -195,8 +195,8 @@ jobs:
               name: "Ubuntu - Clang",
               os: ubuntu-latest,
               build_type: "Debug",
-              cc: "clang-16",
-              cxx: "clang++-16",
+              cc: "clang-18",
+              cxx: "clang++-18",
               generators: "Unix Makefiles",
             }
       runs-on: ${{ matrix.config.os }}
@@ -210,7 +210,7 @@ jobs:
           shell: bash
           run: |
             sudo apt-get update
-            sudo apt-get install -y gcc-13 clang-16 xorg-dev libxinerama-dev libxcursor-dev libgles2-mesa-dev libegl1-mesa-dev libglfw3-dev libglew-dev libstdc++-12-dev extra-cmake-modules libxkbcommon-x11-dev wayland-protocols ninja-build
+            sudo apt-get install -y gcc-13 clang-18 xorg-dev libxinerama-dev libxcursor-dev libgles2-mesa-dev libegl1-mesa-dev libglfw3-dev libglew-dev libstdc++-12-dev extra-cmake-modules libxkbcommon-x11-dev wayland-protocols ninja-build
             sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools vulkan-validationlayers
             cmake --version
             vulkaninfo
@@ -246,6 +246,7 @@ jobs:
             cmake --build . --target HelloWorldSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
             cmake --build . --target ImguiSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
             cmake --build . --target MRTSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
+            cmake --build . --target SubpassDeferredSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
             cmake --build . --target Textured3DCubeSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
             cmake --build . --target TextureViewSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
             cmake --build . --target TinyMeshBindGroupSession_vulkan --parallel ${{ steps.cpu-cores.outputs.count }}
@@ -264,6 +265,7 @@ jobs:
             ./build/shell/HelloWorldSession_vulkan        --headless --viewport-size 1600x900 --screenshot-file HelloWorldSession.png
             ./build/shell/ImguiSession_vulkan             --headless --viewport-size 1600x900 --screenshot-file ImguiSession.png
             ./build/shell/MRTSession_vulkan               --headless --viewport-size 1600x900 --screenshot-file MRTSession.png
+            ./build/shell/SubpassDeferredSession_vulkan   --headless --viewport-size 1600x900 --screenshot-file SubpassDeferredSession.png
             ./build/shell/Textured3DCubeSession_vulkan    --headless --viewport-size 1600x900 --screenshot-file Textured3DCubeSession.png
             ./build/shell/TextureViewSession_vulkan       --headless --viewport-size 1600x900 --screenshot-file TextureViewSession.png
             ./build/shell/TinyMeshBindGroupSession_vulkan --headless --viewport-size 1600x900 --screenshot-file TinyMeshBindGroupSession.png
@@ -289,6 +291,7 @@ jobs:
               HelloWorldSession.png
               ImguiSession.png
               MRTSession.png
+              SubpassDeferredSession.png
               Textured3DCubeSession.png
               TextureViewSession.png
               TinyMeshBindGroupSession.png
@@ -304,7 +307,7 @@ jobs:
       name: "WebGPU - Dawn on lavapipe (Ubuntu)"
       runs-on: ubuntu-latest
       env:
-        DAWN_REVISION: d57bbdb7c907b4d276c6d7bd6fc50115afd9dc85
+        DAWN_REVISION: 42d0e90fe3552a2a8e95ca8e506bc19bbda12729
         CC: clang
         CXX: clang++
       steps:

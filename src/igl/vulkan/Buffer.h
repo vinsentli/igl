@@ -23,7 +23,7 @@ class Buffer final : public IBuffer {
   friend class Device;
 
  public:
-  explicit Buffer(const igl::vulkan::Device& device);
+  explicit Buffer(const Device& device);
   ~Buffer() override = default;
 
   Result upload(const void* data, const BufferRange& range) override;
@@ -43,15 +43,23 @@ class Buffer final : public IBuffer {
     return desc_.type;
   }
 
+  /// @brief Returns the current VkBuffer. For a Ring buffer, this and gpuAddress() mark the current
+  /// copy as read by GPU work (see VulkanContext::markRingBufferRead()), so GPU work must get the
+  /// buffer through one of them.
   [[nodiscard]] VkBuffer getVkBuffer() const;
   [[nodiscard]] VkBufferUsageFlags getBufferUsageFlags() const;
 
+  [[nodiscard]] bool isRingBuffer() const noexcept {
+    return isRingBuffer_;
+  }
+
   /// @brief Returns the current active VulkanBuffer object managed by this class. Since this class
   /// may be used as a Ring Buffer, the active buffer is the buffer currently being accessed.
+  /// Unlike getVkBuffer(), this does not mark a Ring buffer copy as read.
   [[nodiscard]] const std::unique_ptr<VulkanBuffer>& currentVulkanBuffer() const;
 
  private:
-  const igl::vulkan::Device& device_;
+  const Device& device_;
   BufferDesc desc_;
   bool isRingBuffer_ = false;
   uint32_t previousBufferIndex_ = UINT32_MAX;

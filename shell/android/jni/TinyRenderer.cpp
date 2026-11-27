@@ -29,11 +29,14 @@
 #include <shell/shared/renderSession/RenderSession.h>
 #include <shell/shared/renderSession/ShellParams.h>
 #if IGL_BACKEND_VULKAN
+#include <android/data_space.h>
+#include <dlfcn.h>
 #include <igl/ShaderCreator.h>
 #include <igl/vulkan/Device.h>
 #include <igl/vulkan/HWDevice.h>
 #include <igl/vulkan/PlatformDevice.h>
 #include <igl/vulkan/VulkanContext.h>
+#include <igl/vulkan/VulkanSwapchain.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -42,6 +45,34 @@
 #include <unordered_set>
 
 namespace {
+
+#if IGL_BACKEND_VULKAN
+const char* IGL_NULLABLE getHdrDisplayUnsupportedReason(igl::IDevice* IGL_NULLABLE device,
+                                                        ANativeWindow* IGL_NULLABLE window) {
+  if (!device) {
+    return "Vulkan device creation failed";
+  }
+  if (!window) {
+    return "native window unavailable";
+  }
+  auto& context = static_cast<igl::vulkan::Device&>(*device).getVulkanContext();
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&context);
+  if (!context.hasSwapchain() ||
+      context.swapchain_->getFormatColor() != VK_FORMAT_R16G16B16A16_SFLOAT) {
+    return "drawable is not RGBA_F16";
+  }
+  using GetBuffersDataSpaceFn = int32_t (*)(ANativeWindow*);
+  static const auto kGetDataSpace =
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) dlsym() returns void*.
+      reinterpret_cast<GetBuffersDataSpaceFn>(
+          dlsym(RTLD_DEFAULT, "ANativeWindow_getBuffersDataSpace"));
+  if (!kGetDataSpace) {
+    return "ANativeWindow_getBuffersDataSpace() requires API 28";
+  }
+  return kGetDataSpace(window) == ADATASPACE_SCRGB_LINEAR ? nullptr
+                                                          : "window is not ADATASPACE_SCRGB_LINEAR";
+}
+#endif
 
 // Helper functions to read Android system properties.
 std::optional<std::string> getAndroidSystemProperty(const char* keyName) noexcept {
@@ -500,10 +531,12 @@ void TinyRenderer::init(AAssetManager* mgr,
                         shell::IRenderSessionFactory& factory,
                         BackendVersion backendVersion,
                         TextureFormat swapchainColorTextureFormat,
+                        ColorSpace swapchainColorSpace,
                         const std::vector<std::string>& args,
                         float displayCurrentRefreshRateHz,
                         float displayMaxRefreshRateHz) {
   backendVersion_ = backendVersion;
+  requestedSwapchainColorSpace_ = swapchainColorSpace;
   adoptNativeWindow(nativeWindow);
   displayRates_->currentHz = displayCurrentRefreshRateHz;
   displayRates_->maxHz = displayMaxRefreshRateHz;
@@ -554,7 +587,7 @@ void TinyRenderer::init(AAssetManager* mgr,
 
   switch (backendVersion_.flavor) {
 #if IGL_BACKEND_OPENGL
-  case igl::BackendFlavor::OpenGL_ES: {
+  case BackendFlavor::OpenGL_ES: {
     auto hwDevice = opengl::egl::HWDevice();
     // Decide which backend api to use, default as GLES3
     d = hwDevice.create(backendVersion_, &result);
@@ -578,24 +611,18 @@ void TinyRenderer::init(AAssetManager* mgr,
 #endif
 
 #if IGL_BACKEND_VULKAN
-  case igl::BackendFlavor::Vulkan: {
-    IGL_DEBUG_ASSERT(nativeWindow != nullptr);
+  case BackendFlavor::Vulkan: {
+    if (!nativeWindow) {
+      hdrDisplayUnsupportedReason_ = "native window unavailable";
+      return;
+    }
     vulkan::VulkanContextConfig config;
     config.terminateOnValidationError = true;
     config.requestedSwapChainTextureFormat = swapchainColorTextureFormat;
+    config.swapChainColorSpace = swapchainColorSpace;
     // Don't use headless mode on Android - instead we'll render to offscreen surface
     config.headless = false;
     factory.configureVulkanContext(shellParams_, config);
-
-    auto ctx = vulkan::HWDevice::createContext(config, nativeWindow);
-
-    auto devices =
-        vulkan::HWDevice::queryDevices(*ctx, HWDeviceQueryDesc(HWDeviceType::Unknown), &result);
-
-    if (!result.isOk()) {
-      __android_log_print(ANDROID_LOG_ERROR, "igl", "Error: %s\n", result.message.c_str());
-    }
-    IGL_DEBUG_ASSERT(result.isOk());
 
     if (shellParams_.isHeadless) {
       // Use viewport size from shell params for headless mode
@@ -606,34 +633,58 @@ void TinyRenderer::init(AAssetManager* mgr,
       height_ = static_cast<uint32_t>(ANativeWindow_getHeight(nativeWindow));
     }
 
-    // https://github.com/gpuweb/gpuweb/issues/4283
-    // Only 49.5% of Android devices support dualSrcBlend.
-    // Android devices that do not support dualSrcBlend primarily use ARM, ImgTec, and Qualcomm
-    // GPUs.
-    // https://vulkan.gpuinfo.org/listdevicescoverage.php?feature=dualSrcBlend&platform=android&option=not
-    igl::vulkan::VulkanFeatures vulkanFeatures(config);
-    vulkanFeatures.vkPhysicalDeviceFeatures2.features.dualSrcBlend = VK_FALSE;
+    const auto createDevice = [&]() -> std::unique_ptr<IDevice> {
+      auto ctx = vulkan::HWDevice::createContext(config, nativeWindow);
+      if (!ctx) {
+        __android_log_print(ANDROID_LOG_ERROR, "igl", "Vulkan 1.1 or newer is required.\n");
+        return nullptr;
+      }
+      auto devices =
+          vulkan::HWDevice::queryDevices(*ctx, HWDeviceQueryDesc(HWDeviceType::Unknown), &result);
+      if (!result.isOk() || devices.empty()) {
+        __android_log_print(ANDROID_LOG_ERROR, "igl", "Error: %s\n", result.message.c_str());
+        return nullptr;
+      }
+      vulkan::VulkanFeatures vulkanFeatures(config);
+      vulkanFeatures.vkPhysicalDeviceFeatures2.features.dualSrcBlend = VK_FALSE;
+      factory.addVulkanFeatureRequests(vulkanFeatures);
 
-    // Opt-in: sessions may declare extra Vulkan device extensions via the factory.
-    // Default is empty -> behavior unchanged for sessions that declare nothing.
-    const std::vector<std::string> extraDeviceExtensions =
-        factory.requestedVulkanDeviceExtensions();
-    std::vector<const char*> extraDeviceExtensionPtrs;
-    extraDeviceExtensionPtrs.reserve(extraDeviceExtensions.size());
-    for (const auto& ext : extraDeviceExtensions) {
-      extraDeviceExtensionPtrs.push_back(ext.c_str());
+      const std::vector<std::string> extraDeviceExtensions =
+          factory.requestedVulkanDeviceExtensions();
+      std::vector<const char*> extraDeviceExtensionPtrs;
+      extraDeviceExtensionPtrs.reserve(extraDeviceExtensions.size());
+      for (const auto& ext : extraDeviceExtensions) {
+        extraDeviceExtensionPtrs.push_back(ext.c_str());
+      }
+      auto device = vulkan::HWDevice::create(
+          std::move(ctx),
+          devices[0],
+          width_,
+          height_,
+          extraDeviceExtensionPtrs.size(),
+          extraDeviceExtensionPtrs.empty() ? nullptr : extraDeviceExtensionPtrs.data(),
+          &vulkanFeatures,
+          "TinyRenderer",
+          &result);
+      if (!device || !result.isOk()) {
+        IGL_LOG_ERROR("Vulkan device creation failed: %s\n", result.message.c_str());
+        return nullptr;
+      }
+      return device;
+    };
+    d = createDevice();
+    if (swapchainColorSpace == ColorSpace::ExtendedSRGBLinear) {
+      hdrDisplayUnsupportedReason_ = getHdrDisplayUnsupportedReason(d.get(), nativeWindow);
+      if (hdrDisplayUnsupportedReason_) {
+        d.reset();
+        config.requestedSwapChainTextureFormat = TextureFormat::BGRA_SRGB;
+        config.swapChainColorSpace = ColorSpace::SRGBNonlinear;
+        d = createDevice();
+      }
     }
-
-    d = vulkan::HWDevice::create(std::move(ctx),
-                                 devices[0],
-                                 width_, // width
-                                 height_, // height,,
-                                 extraDeviceExtensionPtrs.size(),
-                                 extraDeviceExtensionPtrs.empty() ? nullptr
-                                                                  : extraDeviceExtensionPtrs.data(),
-                                 &vulkanFeatures,
-                                 "TinyRenderer",
-                                 &result);
+    if (!d) {
+      return;
+    }
     break;
   }
 #endif
@@ -656,14 +707,14 @@ void TinyRenderer::init(AAssetManager* mgr,
           "[IGL Shell] --force-multiview: multiview is not supported by this device. "
           "Running in normal mono mode.\n");
       shellParams_.forceMultiview = false;
-      shellParams_.renderMode = igl::shell::RenderMode::Mono;
+      shellParams_.renderMode = shell::RenderMode::Mono;
       shellParams_.viewParams.clear();
       shellParams_.shouldPresent = true;
     }
 
-    platform_ = std::make_shared<igl::shell::PlatformAndroid>(std::move(d));
+    platform_ = std::make_shared<shell::PlatformAndroid>(std::move(d));
     IGL_DEBUG_ASSERT(platform_ != nullptr);
-    static_cast<igl::shell::FileLoaderAndroid&>(platform_->getFileLoader()).setAssetManager(mgr);
+    static_cast<shell::FileLoaderAndroid&>(platform_->getFileLoader()).setAssetManager(mgr);
 
     // Sync surface dimensions to ShellParams for multiview
     if (shellParams_.forceMultiview) {
@@ -683,6 +734,15 @@ void TinyRenderer::init(AAssetManager* mgr,
   // Outside the ContextGuard above, so the EGL lever is read against the context the shell
   // presents on rather than whichever one IGL left current while building the device.
   installPresentationRateBackend();
+}
+
+bool TinyRenderer::isHdrDisplay() const {
+#if IGL_BACKEND_VULKAN
+  return backendVersion_.flavor == BackendFlavor::Vulkan && platform_ &&
+         getHdrDisplayUnsupportedReason(&platform_->getDevice(), nativeWindow_) == nullptr;
+#else
+  return false;
+#endif
 }
 
 void TinyRenderer::setDisplayRates(float currentHz, float maxHz, bool reinstallBackend) {
@@ -707,9 +767,9 @@ void TinyRenderer::installPresentationRateBackend() {
     (void)igl::shell::setNativeWindowFrameRate(nativeWindow_, displayRates_->maxHz);
   }
 
-  igl::shell::FrameDivider divider;
+  shell::FrameDivider divider;
 #if IGL_BACKEND_OPENGL
-  if (backendVersion_.flavor == igl::BackendFlavor::OpenGL_ES) {
+  if (backendVersion_.flavor == BackendFlavor::OpenGL_ES) {
     divider = eglSwapIntervalDivider();
   }
 #endif
@@ -733,6 +793,9 @@ void TinyRenderer::recreateSwapchain(ANativeWindow* nativeWindow, bool createSur
 
 void TinyRenderer::rebuildSwapchain(bool createSurface) {
 #if IGL_BACKEND_VULKAN
+  if (!platform_ || !session_) {
+    return;
+  }
   if (nativeWindow_ == nullptr && !shellParams_.isHeadless) {
     // No window to build against: it was released and no replacement arrived (a null
     // Surface reaches onSurfacesChanged() as "nothing new", not as "window gone"). There is
@@ -747,11 +810,14 @@ void TinyRenderer::rebuildSwapchain(bool createSurface) {
     height_ = static_cast<uint32_t>(ANativeWindow_getHeight(nativeWindow_));
   }
 
-  auto* platformDevice = platform_->getDevice().getPlatformDevice<igl::vulkan::PlatformDevice>();
+  // May be the first device use on a new render thread, before render() claims the context.
+  platform_->getDevice().setCurrentThread();
+
+  auto* platformDevice = platform_->getDevice().getPlatformDevice<vulkan::PlatformDevice>();
   // need clear the cached textures before recreate swap chain.
   platformDevice->clear();
 
-  auto& vulkanDevice = static_cast<igl::vulkan::Device&>(platform_->getDevice());
+  auto& vulkanDevice = static_cast<vulkan::Device&>(platform_->getDevice());
   auto& vkContext = vulkanDevice.getVulkanContext();
 
   if (createSurface) {
@@ -890,6 +956,9 @@ void TinyRenderer::stereoPresent(IDevice& device) {
 }
 
 bool TinyRenderer::render(float displayScale) {
+  if (!platform_ || !session_) {
+    return false;
+  }
   // process user input
   IGL_DEBUG_ASSERT(platform_ != nullptr);
   platform_->getInputDispatcher().processEvents();
@@ -933,19 +1002,19 @@ bool TinyRenderer::render(float displayScale) {
     // Normal mode: create surface textures from native drawable
     switch (backendVersion_.flavor) {
 #if IGL_BACKEND_OPENGL
-    case igl::BackendFlavor::OpenGL_ES: {
+    case BackendFlavor::OpenGL_ES: {
       auto* platformDevice =
           platform_->getDevice().getPlatformDevice<opengl::egl::PlatformDevice>();
       surfaceTextures.color =
           platformDevice->createTextureFromNativeDrawable(swapchainColorTextureFormat_, &result);
       surfaceTextures.depth =
-          platformDevice->createTextureFromNativeDepth(igl::TextureFormat::Z_UNorm24, &result);
+          platformDevice->createTextureFromNativeDepth(TextureFormat::Z_UNorm24, &result);
       break;
     }
 #endif
 
 #if IGL_BACKEND_VULKAN
-    case igl::BackendFlavor::Vulkan: {
+    case BackendFlavor::Vulkan: {
       auto* platformDevice = platform_->getDevice().getPlatformDevice<vulkan::PlatformDevice>();
       surfaceTextures.color = platformDevice->createTextureFromNativeDrawable(&result);
       surfaceTextures.depth =
@@ -1036,13 +1105,13 @@ void TinyRenderer::onSurfacesChanged(ANativeWindow* nativeWindow, int width, int
   if (nativeWindow != nullptr) {
     adoptNativeWindow(nativeWindow);
   }
-  if (shellParams_.isHeadless) {
+  if (!platform_ || !session_ || shellParams_.isHeadless) {
     return;
   }
   width_ = static_cast<uint32_t>(width);
   height_ = static_cast<uint32_t>(height);
 #if IGL_BACKEND_OPENGL
-  if (backendVersion_.flavor == igl::BackendFlavor::OpenGL_ES) {
+  if (backendVersion_.flavor == BackendFlavor::OpenGL_ES) {
     auto* readSurface = eglGetCurrentSurface(EGL_READ);
     auto* drawSurface = eglGetCurrentSurface(EGL_DRAW);
 
@@ -1062,7 +1131,7 @@ void TinyRenderer::onSurfacesChanged(ANativeWindow* nativeWindow, int width, int
 #endif
 
 #if IGL_BACKEND_VULKAN
-  if (backendVersion_.flavor == igl::BackendFlavor::Vulkan) {
+  if (backendVersion_.flavor == BackendFlavor::Vulkan) {
     // rebuildSwapchain() rather than recreateSwapchain(): the window was already adopted at
     // the top of this function, so going back through the adopt would release a reference
     // this path never acquired.
@@ -1073,10 +1142,13 @@ void TinyRenderer::onSurfacesChanged(ANativeWindow* nativeWindow, int width, int
 }
 
 void TinyRenderer::touchEvent(bool isDown, float x, float y, float dx, float dy) {
+  if (!platform_) {
+    return;
+  }
   const float scale = platform_->getDisplayContext().pixelsPerPoint;
   IGL_DEBUG_ASSERT(scale > 0.0f);
   platform_->getInputDispatcher().queueEvent(
-      igl::shell::TouchEvent(isDown, x / scale, y / scale, dx / scale, dy / scale));
+      shell::TouchEvent(isDown, x / scale, y / scale, dx / scale, dy / scale));
 }
 
 void TinyRenderer::setClearColorValue(float r, float g, float b, float a) {

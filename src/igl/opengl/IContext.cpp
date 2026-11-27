@@ -84,35 +84,35 @@ void logSource(const int count, const char** string, const int* length) {
 
 #define GLCALL(funcName)                                        \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup()); \
-  callCounter_++;                                               \
+  callCounter_.fetch_add(1, std::memory_order_relaxed);         \
   gl##funcName
 
 #define IGLCALL(funcName)                                       \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup()); \
-  callCounter_++;                                               \
+  callCounter_.fetch_add(1, std::memory_order_relaxed);         \
   igl##funcName
 
 #define GLCALL_WITH_RETURN(ret, funcName)                       \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup()); \
-  callCounter_++;                                               \
+  callCounter_.fetch_add(1, std::memory_order_relaxed);         \
   ret = gl##funcName
 
 #define IGLCALL_WITH_RETURN(ret, funcName)                      \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup()); \
-  callCounter_++;                                               \
+  callCounter_.fetch_add(1, std::memory_order_relaxed);         \
   ret = igl##funcName
 
 #define GLCALL_PROC(funcPtr, ...)                               \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup()); \
   if (IGL_DEBUG_VERIFY(funcPtr)) {                              \
-    callCounter_++;                                             \
+    callCounter_.fetch_add(1, std::memory_order_relaxed);       \
     (*funcPtr)(__VA_ARGS__);                                    \
   }
 
 #define GLCALL_PROC_WITH_RETURN(ret, funcPtr, returnOnError, ...) \
   IGL_SOFT_ASSERT(isCurrentContext() || isCurrentSharegroup());   \
   if (IGL_DEBUG_VERIFY(funcPtr)) {                                \
-    callCounter_++;                                               \
+    callCounter_.fetch_add(1, std::memory_order_relaxed);         \
     ret = (*funcPtr)(__VA_ARGS__);                                \
   } else {                                                        \
     ret = returnOnError;                                          \
@@ -810,7 +810,7 @@ IContext::IContext() : deviceFeatureSet_(*this) {
 
 IContext::~IContext() {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DESTROY);
-  IGL_SOFT_ASSERT(refCount_ == 0,
+  IGL_SOFT_ASSERT(refCount_.load(std::memory_order_acquire) == 0,
                   "Dangling IContext reference left behind."
                   // @fb-only
   );
@@ -1697,6 +1697,42 @@ void IContext::blendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {
   GLCHECK_ERRORS();
 }
 
+namespace {
+// Returns the function that sets the state of one draw buffer: `core` if the context has it as a
+// core function, otherwise `oes` or `ext` if the context has that extension, or nullptr
+template<typename Proc>
+Proc IGL_NULLABLE
+selectDrawBuffersIndexedProc(const DeviceFeatureSet& features, Proc core, Proc oes, Proc ext) {
+  if (features.hasInternalRequirement(InternalRequirement::DrawBuffersIndexedExtReq)) {
+    if (features.hasExtension(Extensions::DrawBuffersIndexedOes)) {
+      return oes;
+    }
+    if (features.hasExtension(Extensions::DrawBuffersIndexedExt)) {
+      return ext;
+    }
+    return nullptr;
+  }
+  return features.hasInternalFeature(InternalFeatures::DrawBuffersIndexed) ? core : nullptr;
+}
+} // namespace
+
+void IContext::blendEquationSeparatei(GLuint buf, GLenum modeRGB, GLenum modeAlpha) {
+  if (blendEquationSeparateiProc_ == nullptr) {
+    blendEquationSeparateiProc_ = selectDrawBuffersIndexedProc(deviceFeatureSet_,
+                                                               iglBlendEquationSeparatei,
+                                                               iglBlendEquationSeparateiOES,
+                                                               iglBlendEquationSeparateiEXT);
+    IGL_DEBUG_ASSERT(blendEquationSeparateiProc_,
+                     "No supported function for glBlendEquationSeparatei\n");
+  }
+  APILOG("glBlendEquationSeparatei(%u, %s, %s)\n",
+         buf,
+         GL_ENUM_TO_STRING(modeRGB),
+         GL_ENUM_TO_STRING(modeAlpha));
+  GLCALL_PROC(blendEquationSeparateiProc_, buf, modeRGB, modeAlpha);
+  GLCHECK_ERRORS();
+}
+
 void IContext::blendFunc(GLenum sfactor, GLenum dfactor) {
   APILOG("glBlendFunc(%s, %s)\n", GL_ENUM_TO_STRING(sfactor), GL_ENUM_TO_STRING(dfactor));
   GLCALL(BlendFunc)(sfactor, dfactor);
@@ -1717,6 +1753,28 @@ void IContext::blendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, 
          GL_ENUM_TO_STRING(srcAlpha),
          GL_ENUM_TO_STRING(dstAlpha));
   GLCALL(BlendFuncSeparate)(srcRGB, dstRGB, srcAlpha, dstAlpha);
+  GLCHECK_ERRORS();
+}
+
+void IContext::blendFuncSeparatei(GLuint buf,
+                                  GLenum srcRGB,
+                                  GLenum dstRGB,
+                                  GLenum srcAlpha,
+                                  GLenum dstAlpha) {
+  if (blendFuncSeparateiProc_ == nullptr) {
+    blendFuncSeparateiProc_ = selectDrawBuffersIndexedProc(deviceFeatureSet_,
+                                                           iglBlendFuncSeparatei,
+                                                           iglBlendFuncSeparateiOES,
+                                                           iglBlendFuncSeparateiEXT);
+    IGL_DEBUG_ASSERT(blendFuncSeparateiProc_, "No supported function for glBlendFuncSeparatei\n");
+  }
+  APILOG("glBlendFuncSeparatei(%u, %s, %s, %s, %s)\n",
+         buf,
+         GL_ENUM_TO_STRING(srcRGB),
+         GL_ENUM_TO_STRING(dstRGB),
+         GL_ENUM_TO_STRING(srcAlpha),
+         GL_ENUM_TO_STRING(dstAlpha));
+  GLCALL_PROC(blendFuncSeparateiProc_, buf, srcRGB, dstRGB, srcAlpha, dstAlpha);
   GLCHECK_ERRORS();
 }
 
@@ -1891,6 +1949,27 @@ void IContext::colorMask(GLboolean red, GLboolean green, GLboolean blue, GLboole
          GL_BOOL_TO_STRING(alpha),
          boundFramebuffer(GL_DRAW_FRAMEBUFFER));
   GLCALL(ColorMask)(red, green, blue, alpha);
+  GLCHECK_ERRORS();
+}
+
+void IContext::colorMaski(GLuint index,
+                          GLboolean red,
+                          GLboolean green,
+                          GLboolean blue,
+                          GLboolean alpha) {
+  if (colorMaskiProc_ == nullptr) {
+    colorMaskiProc_ = selectDrawBuffersIndexedProc(
+        deviceFeatureSet_, iglColorMaski, iglColorMaskiOES, iglColorMaskiEXT);
+    IGL_DEBUG_ASSERT(colorMaskiProc_, "No supported function for glColorMaski\n");
+  }
+  APILOG("glColorMaski(%u, %s, %s, %s, %s) (framebuffer: %u)\n",
+         index,
+         GL_BOOL_TO_STRING(red),
+         GL_BOOL_TO_STRING(green),
+         GL_BOOL_TO_STRING(blue),
+         GL_BOOL_TO_STRING(alpha),
+         boundFramebuffer(GL_DRAW_FRAMEBUFFER));
+  GLCALL_PROC(colorMaskiProc_, index, red, green, blue, alpha);
   GLCHECK_ERRORS();
 }
 
@@ -2373,6 +2452,17 @@ void IContext::disable(GLenum cap) {
   GLCHECK_ERRORS();
 }
 
+void IContext::disablei(GLenum cap, GLuint index) {
+  if (disableiProc_ == nullptr) {
+    disableiProc_ = selectDrawBuffersIndexedProc(
+        deviceFeatureSet_, iglDisablei, iglDisableiOES, iglDisableiEXT);
+    IGL_DEBUG_ASSERT(disableiProc_, "No supported function for glDisablei\n");
+  }
+  APILOG("glDisablei(%s, %u)\n", GL_ENUM_TO_STRING(cap), index);
+  GLCALL_PROC(disableiProc_, cap, index);
+  GLCHECK_ERRORS();
+}
+
 void IContext::disableVertexAttribArray(GLuint index) {
   if (!enableVertexAttribArray_[index])
     return;
@@ -2633,6 +2723,17 @@ void IContext::enable(GLenum cap) {
   GLCHECK_ERRORS();
 }
 
+void IContext::enablei(GLenum cap, GLuint index) {
+  if (enableiProc_ == nullptr) {
+    enableiProc_ =
+        selectDrawBuffersIndexedProc(deviceFeatureSet_, iglEnablei, iglEnableiOES, iglEnableiEXT);
+    IGL_DEBUG_ASSERT(enableiProc_, "No supported function for glEnablei\n");
+  }
+  APILOG("glEnablei(%s, %u)\n", GL_ENUM_TO_STRING(cap), index);
+  GLCALL_PROC(enableiProc_, cap, index);
+  GLCHECK_ERRORS();
+}
+
 void IContext::enableVertexAttribArray(GLuint index) {
 //  if (enableVertexAttribArray_[index])
 //    return;
@@ -2741,6 +2842,10 @@ void IContext::framebufferTexture2DMultisample(GLenum target,
                                                GLuint texture,
                                                GLint level,
                                                GLsizei samples) {
+  if (multisampleNeedsFramebufferTarget_ &&
+      (target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER)) {
+    target = GL_FRAMEBUFFER;
+  }
 #if IGL_API_LOG
   const char* unboundAttachmentType = framebufferAttachmentType(target, attachment);
   GLuint unboundAttachment = framebufferAttachment(target, attachment);
@@ -2758,17 +2863,23 @@ void IContext::framebufferTexture2DMultisample(GLenum target,
                      "No supported function for glFramebufferTexture2DMultisample\n");
   }
 
-  if (maxSamples_ == -1 && framebufferTexture2DMultisampleProc_ != nullptr) {
-    if (deviceFeatureSet_.hasInternalRequirement(InternalRequirement::MultiSampleExtReq) &&
-        deviceFeatureSet_.hasExtension(Extensions::MultiSampleImg)) {
-      getIntegerv(GL_MAX_SAMPLES_IMG, &maxSamples_);
-    } else {
-      getIntegerv(GL_MAX_SAMPLES, &maxSamples_);
-    }
+  if (framebufferTexture2DMultisampleProc_ != nullptr) {
+    samples = std::min(samples, getMaxMultisampledRenderToTextureSamples());
   }
 
-  if (samples > maxSamples_) {
-    samples = maxSamples_;
+  // Certain drivers (I am looking at you Adreno) misbehave according to spec,
+  // where GL_DRAW_FRAMEBUFFER is perfectly valid framebuffer target, but it only recognizes
+  // GL_FRAMEBUFFER meaning that it behaves as if it is `IMG_multisampled_render_to_texture` not
+  // `EXT_multisampled_render_to_texture`. The first call with such a target finds out which kind
+  // of driver this is, so that glGetError() is not needed after every attachment.
+  const bool verifiesTarget = (target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER) &&
+                              !multisampleDrawTargetVerified_ &&
+                              deviceFeatureSet_.hasExtension(Extensions::MultiSampleExt);
+  if (verifiesTarget) {
+    // An error that an earlier call left behind must not look like the driver rejecting the target
+    constexpr int kMaxPendingErrors = 8;
+    for (int i = 0; i < kMaxPendingErrors && getError() != GL_NO_ERROR; ++i) {
+    }
   }
 
   APILOG(
@@ -2787,19 +2898,21 @@ void IContext::framebufferTexture2DMultisample(GLenum target,
   GLCALL_PROC(
       framebufferTexture2DMultisampleProc_, target, attachment, textarget, texture, level, samples);
 
-  // Certain drivers (I am looking at you Adreno) misbehave according to spec,
-  // where GL_DRAW_FRAMEBUFFER is perfectly valid framebuffer target, but it only recognizes
-  // GL_FRAMEBUFFER meaning that it behaves as if it is `IMG_multisampled_render_to_texture` not
-  // `EXT_multisampled_render_to_texture`.
-  auto error = getError();
-  if (error == GL_INVALID_ENUM &&
-      (target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER) &&
-      deviceFeatureSet_.hasExtension(Extensions::MultiSampleExt)) {
-    // Repeat again, now using explicitly GL_FRAMEBUFFER not GL_DRAW/GL_READ.
-    framebufferTexture2DMultisample(GL_FRAMEBUFFER, attachment, textarget, texture, level, samples);
-  } else if (alwaysCheckError_) {
-    lastError_ = error;
-    GL_ASSERT_ERROR(lastError_ == GL_NO_ERROR, __FUNCTION__, __LINE__, error);
+  if (verifiesTarget || alwaysCheckError_) {
+    const GLenum error = getError();
+    if (verifiesTarget && error == GL_INVALID_ENUM) {
+      multisampleNeedsFramebufferTarget_ = true;
+      // Repeat again, now using explicitly GL_FRAMEBUFFER not GL_DRAW/GL_READ.
+      framebufferTexture2DMultisample(
+          GL_FRAMEBUFFER, attachment, textarget, texture, level, samples);
+      return;
+    }
+    multisampleDrawTargetVerified_ = multisampleDrawTargetVerified_ ||
+                                     (verifiesTarget && error == GL_NO_ERROR);
+    if (alwaysCheckError_) {
+      lastError_.store(error, std::memory_order_relaxed);
+      GL_ASSERT_ERROR(error == GL_NO_ERROR, __FUNCTION__, __LINE__, error);
+    }
   }
 }
 
@@ -2838,7 +2951,7 @@ void IContext::frontFace(GLenum mode) {
   GLCHECK_ERRORS();
 }
 
-void IContext::polygonFillMode(IGL_MAYBE_UNUSED GLenum mode) {
+void IContext::polygonFillMode([[maybe_unused]] GLenum mode) {
 #if IGL_OPENGL
   APILOG("glPolygonMode(%s)\n", GL_ENUM_TO_STRING(mode));
   GLCALL(PolygonMode)(GL_FRONT_AND_BACK, mode);
@@ -3156,6 +3269,23 @@ void IContext::getProgramBinary(GLuint program,
   GLCALL(GetProgramBinary)(program, bufSize, length, binaryFormat, binary);
   APILOG(
       "glGetProgramBinary(%u, %d, %p, %p, %p)\n", program, bufSize, length, binaryFormat, binary);
+  GLCHECK_ERRORS();    
+}
+
+void IContext::getInternalformativ(GLenum target,
+                                   GLenum internalformat,
+                                   GLenum pname,
+                                   GLsizei bufSize,
+                                   GLint* params) const {
+  IGLCALL(GetInternalformativ)(target, internalformat, pname, bufSize, params);
+  // NOTE: Must log after call due to return value
+  APILOG("glGetInternalformativ(%s, %s, %s, %d, %p) = %d\n",
+         GL_ENUM_TO_STRING(target),
+         GL_ENUM_TO_STRING(internalformat),
+         GL_ENUM_TO_STRING(pname),
+         bufSize,
+         params,
+         params == nullptr ? 0 : *params);
   GLCHECK_ERRORS();
 }
 
@@ -3402,9 +3532,9 @@ void IContext::importMemoryFd(GLuint memory, GLuint64 size, GLenum handleType, G
   GLCHECK_ERRORS();
 }
 
-void IContext::invalidateFramebuffer(IGL_MAYBE_UNUSED GLenum target,
-                                     IGL_MAYBE_UNUSED GLsizei numAttachments,
-                                     IGL_MAYBE_UNUSED const GLenum* attachments) {
+void IContext::invalidateFramebuffer([[maybe_unused]] GLenum target,
+                                     [[maybe_unused]] GLsizei numAttachments,
+                                     [[maybe_unused]] const GLenum* attachments) {
   if (invalidateFramebufferProc_ == nullptr) {
     if (deviceFeatureSet_.hasInternalRequirement(
             InternalRequirement::InvalidateFramebufferExtReq)) {
@@ -3717,6 +3847,72 @@ void IContext::renderbufferStorageMultisample(GLenum target,
          boundRenderbuffer_);
   GLCALL_PROC(renderbufferStorageMultisampleProc_, target, samples, internalformat, width, height);
   GLCHECK_ERRORS();
+}
+
+void IContext::renderbufferStorageMultisampleImplicit(GLenum target,
+                                                      GLsizei samples,
+                                                      GLenum internalformat,
+                                                      GLsizei width,
+                                                      GLsizei height) {
+  if (renderbufferStorageMultisampleImplicitProc_ == nullptr) {
+    if (deviceFeatureSet_.hasExtension(Extensions::MultiSampleExt)) {
+      renderbufferStorageMultisampleImplicitProc_ = iglRenderbufferStorageMultisampleEXT;
+    } else if (deviceFeatureSet_.hasExtension(Extensions::MultiSampleImg)) {
+      renderbufferStorageMultisampleImplicitProc_ = iglRenderbufferStorageMultisampleIMG;
+    }
+    IGL_DEBUG_ASSERT(renderbufferStorageMultisampleImplicitProc_,
+                     "No supported function for glRenderbufferStorageMultisampleEXT\n");
+  }
+  if (renderbufferStorageMultisampleImplicitProc_ != nullptr) {
+    samples = std::min(samples, getMaxMultisampledRenderToTextureSamples());
+  }
+
+  APILOG("glRenderbufferStorageMultisampleEXT(%s, %u, %s, %u, %u) (renderbuffer: %u)\n",
+         GL_ENUM_TO_STRING(target),
+         samples,
+         GL_ENUM_TO_STRING(internalformat),
+         width,
+         height,
+         boundRenderbuffer_);
+  GLCALL_PROC(
+      renderbufferStorageMultisampleImplicitProc_, target, samples, internalformat, width, height);
+  GLCHECK_ERRORS();
+}
+
+bool IContext::usesImgMultisampledRenderToTexture() const {
+  return !deviceFeatureSet_.hasExtension(Extensions::MultiSampleExt) &&
+         deviceFeatureSet_.hasExtension(Extensions::MultiSampleImg);
+}
+
+GLint IContext::getMaxMultisampledRenderToTextureSamples() {
+  if (maxSamples_ == -1) {
+    if (usesImgMultisampledRenderToTexture()) {
+      getIntegerv(GL_MAX_SAMPLES_IMG, &maxSamples_);
+    } else {
+      // GL_MAX_SAMPLES_EXT of the EXT version has the value of GL_MAX_SAMPLES
+      getIntegerv(GL_MAX_SAMPLES, &maxSamples_);
+    }
+  }
+  return maxSamples_;
+}
+
+GLint IContext::getMaxMultisampledRenderToTextureSamples(GLenum internalFormat) {
+  const GLint maxSamples = getMaxMultisampledRenderToTextureSamples();
+  if (maxSamples <= 0 ||
+      !deviceFeatureSet_.hasInternalFeature(InternalFeatures::InternalFormatQuery)) {
+    return maxSamples;
+  }
+  const auto cached = maxSamplesByFormat_.find(internalFormat);
+  if (cached != maxSamplesByFormat_.end()) {
+    return cached->second;
+  }
+  // The sample counts come in descending order, so the first one is the largest. A format that
+  // cannot be multisampled has none, and the query leaves the 0.
+  GLint maxFormatSamples = 0;
+  getInternalformativ(GL_RENDERBUFFER, internalFormat, GL_SAMPLES, 1, &maxFormatSamples);
+  const GLint result = std::min(maxSamples, maxFormatSamples);
+  maxSamplesByFormat_.emplace(internalFormat, result);
+  return result;
 }
 
 void IContext::framebufferTextureMultiview(GLenum target,
@@ -4600,16 +4796,20 @@ void IContext::vertexAttribDivisor(GLuint index, GLuint divisor) {
 }
 
 Result IContext::getLastError() const {
-  return GL_ERROR_TO_RESULT(lastError_);
+  const GLenum error = lastError_.load(std::memory_order_relaxed);
+  return GL_ERROR_TO_RESULT(error);
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
-GLenum IContext::checkForErrors(IGL_MAYBE_UNUSED const char* callerName,
-                                IGL_MAYBE_UNUSED size_t lineNum) const {
-  lastError_ = getError();
+GLenum IContext::checkForErrors([[maybe_unused]] const char* callerName,
+                                [[maybe_unused]] size_t lineNum) const {
+  // GL error state belongs to the calling thread's current context, so the error is reported from
+  // this call's own read rather than from lastError_, which another thread may have replaced.
+  const GLenum error = getError();
+  lastError_.store(error, std::memory_order_relaxed);
 #if IGL_DEBUG && !IGL_API_LOG
-  static bool gettingMessageLog = false; // Used to avoid recursive entry
-  if (lastError_ != GL_NO_ERROR && !gettingMessageLog &&
+  thread_local bool gettingMessageLog = false; // Used to avoid recursive entry
+  if (error != GL_NO_ERROR && !gettingMessageLog &&
       deviceFeatureSet_.hasInternalFeature(InternalFeatures::DebugMessageCallback)) {
     GLint numMessages = 0;
     getIntegerv(GL_DEBUG_LOGGED_MESSAGES, &numMessages);
@@ -4634,9 +4834,9 @@ GLenum IContext::checkForErrors(IGL_MAYBE_UNUSED const char* callerName,
   }
 #endif //  IGL_DEBUG && !IGL_API_LOG
 
-  GL_ASSERT_ERROR(lastError_ == GL_NO_ERROR, callerName, lineNum, lastError_);
+  GL_ASSERT_ERROR(error == GL_NO_ERROR, callerName, lineNum, error);
 
-  return lastError_;
+  return error;
 }
 
 // This function has no effect in release mode because the current thinking
@@ -4649,7 +4849,7 @@ void IContext::enableAutomaticErrorCheck(bool enable) {
 
 /** Returns current `callCounter_` value. Exposed for testing only. */
 unsigned int IContext::getCallCount() const {
-  return callCounter_;
+  return callCounter_.load(std::memory_order_relaxed);
 }
 
 unsigned int IContext::getCurrentDrawCount() const {
@@ -4661,13 +4861,13 @@ unsigned int IContext::getShaderCompilationCount() const {
 }
 
 void IContext::resetCounters() {
-  callCounter_ = 0;
+  callCounter_.store(0, std::memory_order_relaxed);
 }
 
 bool IContext::addRef() {
   const bool ret = isLikelyValidObject();
   if (ret) {
-    ++refCount_;
+    refCount_.fetch_add(1, std::memory_order_relaxed);
   }
   return ret;
 }
@@ -4675,7 +4875,8 @@ bool IContext::addRef() {
 bool IContext::releaseRef() {
   const bool ret = isLikelyValidObject();
   if (ret) {
-    --refCount_;
+    // Release ordering, so a destructor that observes zero also observes every object's teardown.
+    refCount_.fetch_sub(1, std::memory_order_release);
   }
   return ret;
 }
@@ -4710,7 +4911,7 @@ GLVersion IContext::initializeGLVersion(Result* result) {
     Result::setResult(result, Result::Code::RuntimeError, "Unable to get GL version string\n");
     return DeviceFeatureSet::usesOpenGLES() ? GLVersion::v2_0_ES : GLVersion::v2_0;
   }
-  const GLVersion glVersion = ::igl::opengl::getGLVersion(version);
+  const GLVersion glVersion = getGLVersion(version);
   if (glVersion == GLVersion::NotAvailable) {
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
     Result::setResult(result, Result::Code::RuntimeError, "Unable to get GL version\n");

@@ -7,11 +7,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <igl/vulkan/Common.h>
 #include <igl/vulkan/VulkanFence.h>
 #include <igl/vulkan/VulkanHelpers.h>
 #include <igl/vulkan/VulkanSemaphore.h>
+
+namespace igl::tests {
+class VulkanImmediateCommandsTest;
+}
 
 namespace igl::vulkan {
 
@@ -23,6 +28,9 @@ class VulkanImmediateCommands final {
   // The maximum number of command buffers which can simultaneously exist in the system; when we run
   // out of buffers, we stall and wait until an existing buffer becomes available
   static constexpr uint32_t kMaxCommandBuffers = 12;
+  // The most wait semaphores, and separately the most signal semaphores, that `waitSemaphore()`
+  // and `signalSemaphore()` add to one submission; a call past it returns false and changes
+  // nothing.
   static constexpr uint32_t kMaxInjectedSemaphores = 4;
 
   /** @brief Creates an instance of the class for a specific queue family and whether the fences
@@ -31,14 +39,32 @@ class VulkanImmediateCommands final {
    * it easier for debugging
    * The constructor initializes the vector of `CommandBufferWrapper` structures with
    * a total of `kMaxCommandBuffers`
+   * When `chainSubmitsWithSemaphores` is true, every submission waits on a binary semaphore
+   * signaled by the previous one. When false, each command buffer starts with a full pipeline
+   * barrier instead, which orders it after all earlier work on the queue; only a submission that
+   * carries injected wait semaphores still chains to the next one, because later submissions are
+   * otherwise not ordered after a semaphore wait.
    */
   VulkanImmediateCommands(const VulkanFunctionTable& vf,
                           VkDevice device,
                           uint32_t queueFamilyIndex,
                           bool exportableFences,
-                          bool useTimelineSemaphoreAndSynchronization2,
-                          const char* debugName);
+                          bool useTimelineSemaphore,
+                          bool useSynchronization2,
+                          const char* debugName,
+                          bool chainSubmitsWithSemaphores = true);
   ~VulkanImmediateCommands();
+
+  /// @brief Whether the command pool and all `kMaxCommandBuffers` rows (command buffer, fence and
+  /// semaphore) were created. A pool that is not valid has no usable rows: only its destructor may
+  /// run (it destroys what was created).
+  [[nodiscard]] bool valid() const noexcept {
+    return initResult_ == VK_SUCCESS;
+  }
+  /// @brief The `VkResult` of the first creation that failed, `VK_SUCCESS` for a valid pool.
+  [[nodiscard]] VkResult initResult() const noexcept {
+    return initResult_;
+  }
   VulkanImmediateCommands(const VulkanImmediateCommands&) = delete;
   VulkanImmediateCommands& operator=(const VulkanImmediateCommands&) = delete;
   VulkanImmediateCommands(VulkanImmediateCommands&&) = delete;
@@ -91,6 +117,12 @@ class VulkanImmediateCommands final {
   static_assert(sizeof(SubmitHandle) == sizeof(uint64_t));
   static_assert(std::is_trivially_copyable_v<SubmitHandle>);
 
+ private:
+  /// @brief Where a command buffer row is in its life. `acquire()` takes a `Free` row and makes it
+  /// `Encoding`; `submit()` makes it `Submitted`; `discard()` and a completed `purge()` free it.
+  enum class RowState : uint8_t { Free, Encoding, Submitted };
+
+ public:
   /// @brief The CommandBufferWrapper structure encapsulates all the information needed to manage
   /// the synchronization of a command buffer along with a command buffer
   struct CommandBufferWrapper {
@@ -113,6 +145,9 @@ class VulkanImmediateCommands final {
     /// execution.
     VulkanSemaphore semaphore;
     bool isEncoding = false;
+    /// @brief Where this row is in its life. `setRowState()` is the only writer of this, `cmdBuf`
+    /// and `isEncoding`, so the three cannot drift.
+    RowState state = RowState::Free;
     /// @brief The file descriptor for the underlying VkFence. It's only populated if an FD is set
     /// explicitly using VulkanImmediateCommands::storeFDInSubmitHandle(). It's reset in `acquire()`
     int fd = -1;
@@ -132,6 +167,10 @@ class VulkanImmediateCommands final {
    */
   SubmitHandle submit(const CommandBufferWrapper& wrapper, VkFence signalFence = VK_NULL_HANDLE);
   void discard(const CommandBufferWrapper& wrapper);
+  /// @brief Returns `wrapper`, which was acquired and will never be submitted, to the available
+  /// command buffers. The injected semaphores stay for the next submission, and a handle of
+  /// `wrapper` no longer waits for anything.
+  void release(const CommandBufferWrapper& wrapper);
 
   /// @brief Adds a semaphore to the waits for the next submission.
   [[nodiscard]] bool waitSemaphore(VkSemaphore semaphore, uint64_t waitValue = 0);
@@ -157,9 +196,8 @@ class VulkanImmediateCommands final {
     }
   }
 
-  /// @brief Returns the last semaphore (`lastSubmitSemaphore_`) and reset the member variable to
-  /// `VK_NULL_HANDLE`
-  VkSemaphore acquireLastSubmitSemaphore();
+  /// @brief Returns true if a command buffer has been acquired and not yet submitted or discarded
+  [[nodiscard]] bool isAnyCommandBufferEncoding() const noexcept;
 
   /// @brief Returns the last SubmitHandle, which was submitted when `submit()` was last called
   [[nodiscard]] SubmitHandle getLastSubmitHandle() const;
@@ -196,18 +234,43 @@ class VulkanImmediateCommands final {
   [[nodiscard]] int cachedFDFromSubmitHandle(SubmitHandle handle) const noexcept;
 
   [[nodiscard]] VkCommandPool getVkCommandPool() const { return commandPool_; }
+  /// @brief Returns true once a Vulkan call made by this object has returned
+  /// VK_ERROR_DEVICE_LOST. Device loss is permanent, so it never becomes false again. Safe to call
+  /// from any thread.
+  [[nodiscard]] bool isDeviceLost() const noexcept {
+    return deviceLost_.load(std::memory_order_relaxed);
+  }
 
  private:
+  friend class CommandQueue;
+  friend class tests::VulkanImmediateCommandsTest;
+  /// @brief If `nextCmdBuf` is not null, it is a primary command buffer that the submission runs
+  /// after the one of `wrapper`, such as the recording of a reusable command buffer.
+  SubmitHandle submit(const CommandBufferWrapper& wrapper,
+                      VkSemaphore presentationSemaphore,
+                      VkCommandBuffer nextCmdBuf = VK_NULL_HANDLE);
+
   /// @brief Resets all commands buffers and their associated fences that are valid, are not being
   /// encoded, and have completed execution by the GPU (their fences have been signaled). Resets the
   /// number of available command buffers.
   void purge();
+  /// @brief Moves `wrapper` to `state` and updates its `cmdBuf` and `isEncoding` fields that mirror
+  /// it, so they cannot drift. The only writer of the three.
+  void setRowState(CommandBufferWrapper& wrapper, RowState state) noexcept;
+
+  /// @brief Whether the `cmdBuf` and `isEncoding` fields of `wrapper` agree with its `state`. For
+  /// debug assertions.
+  [[nodiscard]] static bool rowAgreesWithWrapper(const CommandBufferWrapper& wrapper) noexcept;
+
   /// @brief Checks whether the SubmitHandle is recycled. A recycled SubmitHandle is a handle that
-  /// has a submit id greater than the submit id associated with the same command buffer stored
+  /// has a submit id different from the submit id associated with the same command buffer stored
   /// internally in `VulkanImmediateCommands`. A SubmitHandle handle is also recycled if it's empty
   [[nodiscard]] bool isRecycled(SubmitHandle handle) const;
 
- public:
+  /// @brief Returns true if `result` is VK_ERROR_DEVICE_LOST, after recording it in `deviceLost_`
+  bool checkDeviceLost(VkResult result) const noexcept;
+
+public:
   VkQueue queue_ = VK_NULL_HANDLE;
 
  private:
@@ -216,6 +279,9 @@ class VulkanImmediateCommands final {
   VkCommandPool commandPool_ = VK_NULL_HANDLE;
   std::string debugName_;
   std::vector<CommandBufferWrapper> buffers_;
+
+  /// @brief The result of the first failed creation in the constructor (see `valid()`)
+  VkResult initResult_ = VK_SUCCESS;
 
   /// @brief The last submitted handle. Updated on `submit()`
   SubmitHandle lastSubmitHandle_ = SubmitHandle();
@@ -235,7 +301,13 @@ class VulkanImmediateCommands final {
   // @brief The submission counter. Incremented on `submit()`
   uint32_t submitCounter_ = 1;
 
+  bool useTimelineSemaphore_ = false;
   bool useTimelineSemaphoreAndSynchronization2_ = false;
+  bool chainSubmitsWithSemaphores_ = true;
+
+  /// @brief Set once a Vulkan call returned VK_ERROR_DEVICE_LOST. Updated from const methods
+  /// (`isReady()`), and read from any thread by `isDeviceLost()`
+  mutable std::atomic<bool> deviceLost_{false};
 };
 
 } // namespace igl::vulkan

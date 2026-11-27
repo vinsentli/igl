@@ -50,14 +50,12 @@ void ComputeCommandAdapter::setImageTexture(ITexture* texture,
   if (!IGL_DEBUG_VERIFY(index < IGL_TEXTURE_SAMPLERS_MAX)) {
     return;
   }
-  // For compute image textures, we store them in the same array but mark them specially
-  // The format parameter will be used during binding
+  // For compute image textures, we store them in the same array.
   textureStates_[index].first = texture;
   textureStates_[index].second = nullptr; // Image textures don't use samplers
   SET_DIRTY(textureStatesDirty_, index);
 
-  // Store format information for later use (we'll need to extend the state if needed)
-  (void)format; // For now, format is handled by the pipeline state
+  (void)format;
 }
 
 void ComputeCommandAdapter::clearBuffers() {

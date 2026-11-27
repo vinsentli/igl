@@ -31,7 +31,8 @@ ResourcesBinder::ResourcesBinder(const CommandBuffer* commandBuffer,
   cmdBuffer_(commandBuffer ? commandBuffer->getVkCommandBuffer() : VK_NULL_HANDLE),
   bindPoint_(bindPoint),
   nextSubmitHandle_(commandBuffer ? commandBuffer->getNextSubmitHandle()
-                                  : VulkanImmediateCommands::SubmitHandle{}) {
+                                  : VulkanImmediateCommands::SubmitHandle{}),
+  arenas_(commandBuffer ? commandBuffer->getDescriptorPoolsArenas() : nullptr) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
   if (VK_PIPELINE_BIND_POINT_GRAPHICS != bindPoint){
@@ -139,7 +140,7 @@ void ResourcesBinder::bindTexture(uint32_t index, Texture* tex) {
 
 #if IGL_DEBUG_ABORT_ENABLED
   if (newTexture) {
-    const igl::vulkan::VulkanImage& img = newTexture->image;
+    const VulkanImage& img = newTexture->image;
     IGL_DEBUG_ASSERT(img.samples_ == VK_SAMPLE_COUNT_1_BIT,
                      "Multisampled images cannot be sampled in shaders");
     if (bindPoint_ == VK_PIPELINE_BIND_POINT_GRAPHICS) {
@@ -191,7 +192,7 @@ void ResourcesBinder::bindStorageImage(uint32_t index, Texture* tex) {
 
 #if IGL_DEBUG_ABORT_ENABLED
   if (newTexture) {
-    const igl::vulkan::VulkanImage& img = newTexture->image;
+    const VulkanImage& img = newTexture->image;
     IGL_DEBUG_ASSERT(img.samples_ == VK_SAMPLE_COUNT_1_BIT,
                      "Multisampled images cannot be sampled in shaders");
     // If you trip this assert, then you are likely using an IGL texture
@@ -217,63 +218,110 @@ void ResourcesBinder::bindStorageImage(uint32_t index, Texture* tex) {
   }
 }
 
-void ResourcesBinder::updateBindings(VkPipelineLayout layout, const vulkan::PipelineState& state) {
+void ResourcesBinder::bindInputAttachment(uint32_t index,
+                                          Texture* IGL_NULLABLE texture,
+                                          uint32_t mipLevel,
+                                          uint32_t layer,
+                                          FramebufferMode mode) {
+  IGL_PROFILER_FUNCTION();
+
+  if (!IGL_DEBUG_VERIFY(index < IGL_COLOR_ATTACHMENTS_MAX)) {
+    IGL_DEBUG_ABORT("Invalid input attachment index");
+    return;
+  }
+  if (!IGL_DEBUG_VERIFY(isGraphics(),
+                        "Input attachments can be bound only to graphics pipelines")) {
+    return;
+  }
+
+  VkImageView imageView = VK_NULL_HANDLE;
+  if (texture) {
+    const bool isInputAttachment =
+        (texture->getUsage() & TextureDesc::TextureUsageBits::InputAttachment) != 0;
+    if (IGL_DEBUG_VERIFY(
+            isInputAttachment,
+            "Did you forget to specify TextureUsageBits::InputAttachment on your texture?")) {
+      IGL_DEBUG_ASSERT(mipLevel < texture->getNumMipLevels() && layer < texture->getNumVkLayers(),
+                       "Invalid mip level or layer of an input attachment");
+      imageView = texture->getVkImageViewForFramebuffer(mipLevel, layer, mode);
+    }
+  }
+
+  if (bindingsStorageImages_.inputAttachments[index] != imageView) {
+    bindingsStorageImages_.inputAttachments[index] = imageView;
+    isDirtyFlags_ |= DirtyFlagBits_StorageImages;
+  }
+}
+
+void ResourcesBinder::updateBindings(VkPipelineLayout layout, const PipelineState& state) {
   ctx_.features().has_VK_EXT_descriptor_buffer ? updateBindingsByDescriptorBuffer(layout, state)
                                                : updateBindingsByDescriptorSet(layout, state);
 }
 
 void ResourcesBinder::updateBindingsByDescriptorBuffer(VkPipelineLayout layout,
-                                                       const vulkan::PipelineState& state) {
+                                                       const PipelineState& state) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_UPDATE);
 
   IGL_DEBUG_ASSERT(layout != VK_NULL_HANDLE);
 
-  if ((isDirtyFlags_ & DirtyFlagBits_Textures) != 0) {
-    ctx_.updateBindingsTexturesByDescriptorBuffer(cmdBuffer_,
-                                                  layout,
-                                                  bindPoint_,
-                                                  nextSubmitHandle_,
-                                                  bindingsTextures_,
-                                                  *state.dslCombinedImageSamplers,
-                                                  state.info);
-  }
-  if ((isDirtyFlags_ & DirtyFlagBits_Buffers) != 0) {
-    if (!hasBindGlobalBuffers_) {
-      hasBindGlobalBuffers_ = true;
-      ctx_.updateBindingsBuffersByDescriptorBuffer(cmdBuffer_,
-                                                   layout,
-                                                   bindPoint_,
-                                                   kBindPoint_GlobalBuffers,
-                                                   nextSubmitHandle_,
-                                                   bindingsBuffers_,
-                                                   ctx_.getGlobalUBOVulkanDescriptorSetLayout(),
-                                                   ctx_.getGlobalUBOBufferDescs());
-    }
+  // A group whose descriptor buffer could not be allocated stays dirty: the next draw retries it
+  // (this draw proceeds with the previous bindings).
+  uint32_t stillDirty = 0;
 
-    ctx_.updateBindingsBuffersByDescriptorBuffer(cmdBuffer_,
-                                                 layout,
-                                                 bindPoint_,
-                                                 kBindPoint_Buffers,
-                                                 nextSubmitHandle_,
-                                                 bindingsBuffers_,
-                                                 *state.dslBuffers,
-                                                 state.info.buffers);
-  }
-  if ((isDirtyFlags_ & DirtyFlagBits_StorageImages) != 0) {
-    ctx_.updateBindingsStorageImagesByDescriptorBuffer(cmdBuffer_,
+  if ((isDirtyFlags_ & DirtyFlagBits_Textures) != 0) {
+    if (!ctx_.updateBindingsTexturesByDescriptorBuffer(cmdBuffer_,
                                                        layout,
                                                        bindPoint_,
                                                        nextSubmitHandle_,
-                                                       bindingsStorageImages_,
-                                                       *state.dslStorageImages,
-                                                       state.info);
+                                                       bindingsTextures_,
+                                                       *state.dslCombinedImageSamplers,
+                                                       state.info)) {
+      stillDirty |= DirtyFlagBits_Textures;
+    }
+  }
+  if ((isDirtyFlags_ & DirtyFlagBits_Buffers) != 0) {
+    if (!hasBindGlobalBuffers_) {
+      if (!ctx_.updateBindingsBuffersByDescriptorBuffer(cmdBuffer_,
+                                                        layout,
+                                                        bindPoint_,
+                                                        kBindPoint_GlobalBuffers,
+                                                        nextSubmitHandle_,
+                                                        bindingsBuffers_,
+                                                        ctx_.getGlobalUBOVulkanDescriptorSetLayout(),
+                                                        ctx_.getGlobalUBOBufferDescs())) {
+        stillDirty |= DirtyFlagBits_Buffers;                                  
+      } else {
+        hasBindGlobalBuffers_ = true;
+      }
+    }
+    if (!ctx_.updateBindingsBuffersByDescriptorBuffer(cmdBuffer_,
+                                                      layout,
+                                                      bindPoint_,
+                                                      kBindPoint_Buffers,
+                                                      nextSubmitHandle_,
+                                                      bindingsBuffers_,
+                                                      *state.dslBuffers,
+                                                      state.info.buffers)) {
+      stillDirty |= DirtyFlagBits_Buffers;
+    }
+  }
+  if ((isDirtyFlags_ & DirtyFlagBits_StorageImages) != 0) {
+    if (!ctx_.updateBindingsStorageImagesByDescriptorBuffer(cmdBuffer_,
+                                                            layout,
+                                                            bindPoint_,
+                                                            nextSubmitHandle_,
+                                                            bindingsStorageImages_,
+                                                            *state.dslStorageImages,
+                                                            state.info)) {
+      stillDirty |= DirtyFlagBits_StorageImages;
+    }
   }
 
-  isDirtyFlags_ = 0;
+  isDirtyFlags_ = stillDirty;
 }
 
 void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
-                                                    const vulkan::PipelineState& state) {
+                                                    const PipelineState& state) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_UPDATE);
 
   IGL_DEBUG_ASSERT(layout != VK_NULL_HANDLE);
@@ -283,6 +331,7 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
                                 layout,
                                 bindPoint_,
                                 nextSubmitHandle_,
+                                arenas_,
                                 bindingsTextures_,
                                 *state.dslCombinedImageSamplers,
                                 state.info);
@@ -304,6 +353,7 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
                                bindPoint_,
                                kBindPoint_Buffers,
                                nextSubmitHandle_,
+                               arenas_,
                                bindingsBuffers_,
                                *state.dslBuffers,
                                state.info.buffers);
@@ -313,6 +363,7 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
                                      layout,
                                      bindPoint_,
                                      nextSubmitHandle_,
+                                     arenas_,
                                      bindingsStorageImages_,
                                      *state.dslStorageImages,
                                      state.info);
@@ -324,11 +375,16 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
 void ResourcesBinder::bindPipeline(VkPipeline pipeline, const util::SpvModuleInfo* info) {
   IGL_PROFILER_FUNCTION();
 
+  if (!info) {
+    lastInfo_ = nullptr;
+  }
+
   if (lastPipelineBound_ == pipeline) {
     return;
   }
 
-  if (info) {
+  const bool keepDescriptors = keepDescriptorsOnNextBind_ && info == lastInfo_;
+  if (info && !keepDescriptors) {
     // a new pipeline might want a new descriptors configuration
     if (!info->buffers.empty()) {
       isDirtyFlags_ |= DirtyFlagBits_Buffers;
@@ -336,12 +392,14 @@ void ResourcesBinder::bindPipeline(VkPipeline pipeline, const util::SpvModuleInf
     if (!info->textures.empty()) {
       isDirtyFlags_ |= DirtyFlagBits_Textures;
     }
-    if (!info->images.empty()) {
+    if (!info->images.empty() || !info->inputAttachments.empty()) {
       isDirtyFlags_ |= DirtyFlagBits_StorageImages;
     }
   }
+  keepDescriptorsOnNextBind_ = false;
 
   lastPipelineBound_ = pipeline;
+  lastInfo_ = info;
 
   if (pipeline != VK_NULL_HANDLE) {
 #if IGL_VULKAN_PRINT_COMMANDS
@@ -352,6 +410,24 @@ void ResourcesBinder::bindPipeline(VkPipeline pipeline, const util::SpvModuleInf
 #endif // IGL_VULKAN_PRINT_COMMANDS
     ctx_.vf_.vkCmdBindPipeline(cmdBuffer_, bindPoint_, pipeline);
   }
+}
+
+void ResourcesBinder::invalidateBoundPipeline() {
+  IGL_PROFILER_FUNCTION();
+
+  lastPipelineBound_ = VK_NULL_HANDLE;
+  keepDescriptorsOnNextBind_ = true;
+}
+
+void ResourcesBinder::invalidateAll() {
+  IGL_PROFILER_FUNCTION();
+
+  lastPipelineBound_ = VK_NULL_HANDLE;
+  // As after invalidateBoundPipeline(), the next pipeline marks resource types dirty only if its
+  // shaders differ from the ones of the last pipeline. A caller that clears the dirty flag of a
+  // type can then tell from the flag that the type needs a new descriptor set.
+  keepDescriptorsOnNextBind_ = true;
+  isDirtyFlags_ = DirtyFlagBits_Textures | DirtyFlagBits_Buffers | DirtyFlagBits_StorageImages;
 }
 
 } // namespace igl::vulkan

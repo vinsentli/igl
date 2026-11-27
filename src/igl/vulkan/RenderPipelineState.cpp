@@ -19,15 +19,15 @@ namespace igl::vulkan {
 
 VkPrimitiveTopology primitiveTypeToVkPrimitiveTopology(PrimitiveType t) {
   switch (t) {
-  case igl::PrimitiveType::Point:
+  case PrimitiveType::Point:
     return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-  case igl::PrimitiveType::Line:
+  case PrimitiveType::Line:
     return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-  case igl::PrimitiveType::LineStrip:
+  case PrimitiveType::LineStrip:
     return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-  case igl::PrimitiveType::Triangle:
+  case PrimitiveType::Triangle:
     return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-  case igl::PrimitiveType::TriangleStrip:
+  case PrimitiveType::TriangleStrip:
     return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
   }
   IGL_DEBUG_ABORT("Implement PrimitiveType = %u", static_cast<uint32_t>(t));
@@ -36,9 +36,9 @@ VkPrimitiveTopology primitiveTypeToVkPrimitiveTopology(PrimitiveType t) {
 
 VkPolygonMode polygonFillModeToVkPolygonMode(PolygonFillMode mode) {
   switch (mode) {
-  case igl::PolygonFillMode::Fill:
+  case PolygonFillMode::Fill:
     return VK_POLYGON_MODE_FILL;
-  case igl::PolygonFillMode::Line:
+  case PolygonFillMode::Line:
     return VK_POLYGON_MODE_LINE;
   }
   IGL_DEBUG_ABORT("Implement a missing polygon fill mode");
@@ -47,11 +47,11 @@ VkPolygonMode polygonFillModeToVkPolygonMode(PolygonFillMode mode) {
 
 VkCullModeFlags cullModeToVkCullMode(CullMode mode) {
   switch (mode) {
-  case igl::CullMode::Disabled:
+  case CullMode::Disabled:
     return VK_CULL_MODE_NONE;
-  case igl::CullMode::Front:
+  case CullMode::Front:
     return VK_CULL_MODE_FRONT_BIT;
-  case igl::CullMode::Back:
+  case CullMode::Back:
     return VK_CULL_MODE_BACK_BIT;
   }
   IGL_DEBUG_ABORT("Implement a missing cull mode");
@@ -60,9 +60,9 @@ VkCullModeFlags cullModeToVkCullMode(CullMode mode) {
 
 VkFrontFace windingModeToVkFrontFace(WindingMode mode) {
   switch (mode) {
-  case igl::WindingMode::Clockwise:
+  case WindingMode::Clockwise:
     return VK_FRONT_FACE_CLOCKWISE;
-  case igl::WindingMode::CounterClockwise:
+  case WindingMode::CounterClockwise:
     return VK_FRONT_FACE_COUNTER_CLOCKWISE;
   }
   IGL_DEBUG_ABORT("Wrong winding order (cannot be more than 2)");
@@ -201,10 +201,10 @@ VkBool32 checkDualSrcBlendFactor(BlendFactor value, VkBool32 dualSrcBlendSupport
   if (!dualSrcBlendSupported) {
     // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
     switch (value) {
-    case igl::BlendFactor::Src1Color:
-    case igl::BlendFactor::OneMinusSrc1Color:
-    case igl::BlendFactor::Src1Alpha:
-    case igl::BlendFactor::OneMinusSrc1Alpha:
+    case BlendFactor::Src1Color:
+    case BlendFactor::OneMinusSrc1Color:
+    case BlendFactor::Src1Alpha:
+    case BlendFactor::OneMinusSrc1Alpha:
       IGL_DEBUG_ASSERT_NOT_REACHED();
       return VK_FALSE;
     default:
@@ -263,23 +263,22 @@ VkBlendFactor blendFactorToVkBlendFactor(BlendFactor value) {
 
 VkColorComponentFlags colorWriteMaskToVkColorComponentFlags(ColorWriteMask value) {
   VkColorComponentFlags result = 0;
-  if ((value & igl::kColorWriteBitsRed) != 0) {
+  if ((value & kColorWriteBitsRed) != 0) {
     result |= VK_COLOR_COMPONENT_R_BIT;
   }
-  if ((value & igl::kColorWriteBitsGreen) != 0) {
+  if ((value & kColorWriteBitsGreen) != 0) {
     result |= VK_COLOR_COMPONENT_G_BIT;
   }
-  if ((value & igl::kColorWriteBitsBlue) != 0) {
+  if ((value & kColorWriteBitsBlue) != 0) {
     result |= VK_COLOR_COMPONENT_B_BIT;
   }
-  if ((value & igl::kColorWriteBitsAlpha) != 0) {
+  if ((value & kColorWriteBitsAlpha) != 0) {
     result |= VK_COLOR_COMPONENT_A_BIT;
   }
   return result;
 }
 
-RenderPipelineState::RenderPipelineState(const igl::vulkan::Device& device,
-                                         RenderPipelineDesc desc) :
+RenderPipelineState::RenderPipelineState(const Device& device, RenderPipelineDesc desc) :
   IRenderPipelineState(desc),
   PipelineState(device.getVulkanContext(),
                 desc.shaderStages.get(),
@@ -291,8 +290,7 @@ RenderPipelineState::RenderPipelineState(const igl::vulkan::Device& device,
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
 
   // Iterate and cache vertex input bindings and attributes
-  const igl::vulkan::VertexInputState* vstate =
-      static_cast<VertexInputState*>(desc_.vertexInputState.get());
+  const VertexInputState* vstate = static_cast<VertexInputState*>(desc_.vertexInputState.get());
 
   vertexInputStateCreateInfo_ = {.sType =
                                      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -406,6 +404,13 @@ VkPipeline RenderPipelineState::getVkPipeline(
   // This is safe because desc_.targetDesc already pins the format expectations
   // for this RenderPipelineState, so all render passes it encounters are compatible.
   cacheKey.renderPassIndex = 0;
+  // Render passes with several subpasses are compatible with each other only if they have the same
+  // subpasses, which is what `renderPassCompatIndex` identifies. A pipeline also belongs to one
+  // subpass. A render pass with a single subpass leaves both out of the key.
+  if (!cacheKey.multiSubpass) {
+    cacheKey.renderPassCompatIndex = 0;
+    cacheKey.subpassIndex = 0;
+  }
 
   const auto it = pipelines_.find(cacheKey);
 
@@ -469,7 +474,7 @@ VkPipeline RenderPipelineState::getVkPipeline(
        dualSrcBlendSupported = dualSrcBlendSupported](auto attachment) mutable {
         if (attachment.textureFormat != TextureFormat::Invalid) {
           // In Vulkan color write bits are part of blending.
-          if (!attachment.blendEnabled && attachment.colorWriteMask == igl::kColorWriteBitsAll) {
+          if (!attachment.blendEnabled && attachment.colorWriteMask == kColorWriteBitsAll) {
             colorBlendAttachmentStates.push_back(VkPipelineColorBlendAttachmentState{
                 .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
                 .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
@@ -511,7 +516,7 @@ VkPipeline RenderPipelineState::getVkPipeline(
   VkSpecializationInfo meshSpecInfo{};
   VkSpecializationInfo fragSpecInfo{};
 
-  if (desc_.shaderStages->getType() == igl::ShaderStagesType::Render) {
+  if (desc_.shaderStages->getType() == ShaderStagesType::Render) {
     const auto& vertModule = desc_.shaderStages->getVertexModule();
     vertSpecInfo = buildSpecializationInfo(vertModule->info().functionConstantValues, vertEntries);
     stages.emplace_back(VkPipelineShaderStageCreateInfo{
@@ -631,6 +636,7 @@ VkPipeline RenderPipelineState::getVkPipeline(
           .frontFace(frontFace)
           .vertexInputState(vertexInputStateCreateInfo_)
           .colorBlendAttachmentStates(colorBlendAttachmentStates)
+          .subpass(cacheKey.subpassIndex)
           .build(ctx.vf_,
                  ctx.getVkDevice(),
                  flags,
@@ -649,7 +655,7 @@ VkPipeline RenderPipelineState::getVkPipeline(
   return pipeline;
 }
 
-int RenderPipelineState::getIndexByName(const igl::NameHandle& name, ShaderStage stage) const {
+int RenderPipelineState::getIndexByName(const NameHandle& name, ShaderStage stage) const {
   IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   (void)name;
   (void)stage;

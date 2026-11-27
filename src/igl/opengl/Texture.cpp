@@ -22,6 +22,10 @@ uint32_t Texture::getNumLayers() const {
   return numLayers_;
 }
 
+ResourceStorage Texture::getStorage() const {
+  return storage_;
+}
+
 uint32_t Texture::getSamples() const {
   return numSamples_;
 }
@@ -100,6 +104,7 @@ Result Texture::create(const TextureDesc& desc, bool hasStorageAlready) {
     type_ = desc.type;
     numLayers_ = desc.numLayers;
     numSamples_ = desc.numSamples;
+    storage_ = desc.storage;
     numMipLevels_ = desc.numMipLevels;
     mipmapGeneration_ = desc.mipmapGeneration;
     if (!getContext().deviceFeatures().hasFeature(DeviceFeatures::TexturePartialMipChain)) {
@@ -155,6 +160,10 @@ GLint Texture::getAlignment(uint32_t stride, uint32_t mipLevel, uint32_t widthAt
 }
 
 bool Texture::isImplicitStorage() const {
+  return false;
+}
+
+bool Texture::canAttachMultisampledRenderToTexture() const {
   return false;
 }
 
@@ -344,14 +353,19 @@ bool Texture::toFormatDescGL(const IContext& ctx,
     }
     return true;
 
-  case TextureFormat::RGBA_SRGB:
-    format = deviceFeatures.hasExtension(Extensions::Srgb) ? GL_SRGB_ALPHA : GL_RGBA;
+  case TextureFormat::RGBA_SRGB: {
+    const bool usesGles3OrNewer = DeviceFeatureSet::usesOpenGLES() &&
+                                  deviceFeatures.getGLVersion() >= GLVersion::v3_0_ES;
+    const bool usesLegacySrgbFormat = deviceFeatures.hasExtension(Extensions::Srgb) &&
+                                      !usesGles3OrNewer;
+    format = usesLegacySrgbFormat ? GL_SRGB_ALPHA : GL_RGBA;
     type = GL_UNSIGNED_BYTE;
     internalFormat = GL_SRGB8_ALPHA8;
     if (texImage && !deviceFeatures.hasTextureFeature(TextureFeatures::ColorTexImageSrgba8)) {
       internalFormat = GL_SRGB_ALPHA;
     }
     return true;
+  }
 
   case TextureFormat::BGRA_SRGB:
     format = GL_BGRA;
@@ -962,6 +976,10 @@ bool Texture::toFormatDescGL(const IContext& ctx,
     internalFormat = GL_DEPTH_COMPONENT32;
     if (texImage && deviceFeatures.hasInternalRequirement(InternalRequirement::Depth32Unsized)) {
       internalFormat = GL_DEPTH_COMPONENT;
+    } else if (DeviceFeatureSet::usesOpenGLES() &&
+               deviceFeatures.getGLVersion() >= GLVersion::v3_0_ES) {
+      type = GL_FLOAT;
+      internalFormat = GL_DEPTH_COMPONENT32F;
     }
     return true;
 

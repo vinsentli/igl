@@ -16,7 +16,7 @@ namespace igl::opengl {
 
 namespace {
 
-void logBlendFactorError(IGL_MAYBE_UNUSED const char* value) {
+void logBlendFactorError([[maybe_unused]] const char* value) {
   IGL_DEBUG_ABORT("OpenGL does not support blend mode:  %s, setting to GL_ONE instead\n", value);
 }
 
@@ -256,8 +256,8 @@ void RenderPipelineState::bind() {
 
   // polygon rasterization mode
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::PolygonFillMode)) {
-    getContext().polygonFillMode((desc_.polygonFillMode == igl::PolygonFillMode::Fill) ? GL_FILL
-                                                                                       : GL_LINE);
+    getContext().polygonFillMode((desc_.polygonFillMode == PolygonFillMode::Fill) ? GL_FILL
+                                                                                  : GL_LINE);
   }
 
   // alpha-to-coverage (only meaningful when MSAA is active)
@@ -328,9 +328,9 @@ void RenderPipelineState::bindVertexAttributes(size_t bufferIndex,
             bufferOffset);
 
     if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::VertexAttribDivisor)) {
-      if (attribute.sampleFunction == igl::VertexSampleFunction::PerVertex) {
+      if (attribute.sampleFunction == VertexSampleFunction::PerVertex) {
         getContext().vertexAttribDivisor(location, 0);
-      } else if (attribute.sampleFunction == igl::VertexSampleFunction::Instance) {
+      } else if (attribute.sampleFunction == VertexSampleFunction::Instance) {
         getContext().vertexAttribDivisor(location, static_cast<GLuint>(attribute.sampleRate));
       } else {
         getContext().vertexAttribDivisor(location, 0);
@@ -359,9 +359,7 @@ void RenderPipelineState::unbindPrevPipelineVertexAttributes() {
 // bind the unit to the location, then activate the unit.
 //
 // Prerequisite: The shader program has to be loaded
-Result RenderPipelineState::bindTextureUnit(size_t unit,
-                                            uint8_t bindTarget,
-                                            Texture& texture) {
+Result RenderPipelineState::bindTextureUnit(size_t unit, uint8_t bindTarget, Texture& texture) {
   IGL_PROFILER_FUNCTION();
   if (!desc_.shaderStages) {
     return Result{Result::Code::InvalidOperation, "No shader set\n"};
@@ -372,7 +370,7 @@ Result RenderPipelineState::bindTextureUnit(size_t unit,
   }
 
   GLint samplerLocation = -1;
-  if (bindTarget == igl::BindTarget::kVertex) {
+  if (bindTarget == BindTarget::kVertex) {
     auto it = vertexTextureUnitRemap_.find(unit);
     if (it == vertexTextureUnitRemap_.end()) {
       return Result{Result::Code::RuntimeError, "Unable to find sampler location\n"};

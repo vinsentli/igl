@@ -9,11 +9,14 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
-#include <TargetConditionals.h>
+#import <Metal/MTLBlitCommandEncoder.h>
+#import <Metal/MTLCommandBuffer.h>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 #include <igl/FramebufferWrapper.h>
+#include <igl/IGLSafeC.h>
 #include <igl/Macros.h>
 #include <igl/metal/Buffer.h>
 #include <igl/metal/BufferSynchronizationManager.h>
@@ -58,7 +61,10 @@ std::shared_ptr<ICommandQueue> Device::createCommandQueue( // NOLINT(bugprone-ex
   auto resource =
       std::make_shared<CommandQueue>(*this, metalObject, bufferSyncManager_, deviceStatistics_);
 
-  mostRecentCommandQueue_ = resource;
+  {
+    const std::lock_guard<std::mutex> lock(mostRecentCommandQueueMutex_);
+    mostRecentCommandQueue_ = resource;
+  }
 
   Result::setOk(outResult);
   return resource;
@@ -66,15 +72,73 @@ std::shared_ptr<ICommandQueue> Device::createCommandQueue( // NOLINT(bugprone-ex
 
 namespace {
 id<MTLBuffer> createMetalBuffer(id<MTLDevice> device,
+                                id<MTLCommandQueue> initQueue,
                                 const BufferDesc& desc,
-                                MTLResourceOptions options) {
+                                MTLResourceOptions options,
+                                Result* outResult) {
+  IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   id<MTLBuffer> metalObject = nil;
-  if (desc.data != nullptr) {
+  if (desc.data != nullptr &&
+      (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate) {
+    @autoreleasepool {
+      if (desc.length > std::numeric_limits<size_t>::max() - 3) {
+        Result::setResult(outResult, Result::Code::ArgumentOutOfRange, "Buffer size is too large");
+        return nil;
+      }
+      // Buffer blits on macOS require four-byte alignment, including the copied size.
+      const size_t allocationSize = (desc.length + 3) & ~size_t{3};
+      metalObject = [device newBufferWithLength:allocationSize options:options];
+      id<MTLBuffer> staging = [device newBufferWithLength:allocationSize
+                                                  options:MTLResourceStorageModeShared];
+      if (!metalObject || !staging || !staging.contents) {
+        Result::setResult(outResult,
+                          Result::Code::RuntimeError,
+                          "Failed to allocate buffers for private buffer initialization");
+        return nil;
+      }
+      if (try_checked_memcpy(staging.contents, allocationSize, desc.data, desc.length) != 0) {
+        Result::setResult(outResult,
+                          Result::Code::ArgumentOutOfRange,
+                          "Private buffer initialization exceeds its staging allocation");
+        return nil;
+      }
+      if (allocationSize != desc.length) {
+        std::memset(
+            static_cast<uint8_t*>(staging.contents) + desc.length, 0, allocationSize - desc.length);
+      }
+      id<MTLCommandBuffer> commandBuffer = [initQueue commandBuffer];
+      id<MTLBlitCommandEncoder> encoder = [commandBuffer blitCommandEncoder];
+      if (!commandBuffer || !encoder) {
+        Result::setResult(outResult,
+                          Result::Code::RuntimeError,
+                          "Failed to allocate resources for private buffer initialization");
+        return nil;
+      }
+      [encoder copyFromBuffer:staging
+                 sourceOffset:0
+                     toBuffer:metalObject
+            destinationOffset:0
+                         size:allocationSize];
+      [encoder endEncoding];
+      [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+          IGL_LOG_ERROR("Private buffer initialization did not complete successfully\n");
+        }
+      }];
+      // No CPU wait: the copy is ordered ahead of any work committed later on the same queue.
+      [commandBuffer commit];
+    }
+  } else if (desc.data != nullptr) {
     metalObject = [device newBufferWithBytes:desc.data length:desc.length options:options];
   } else {
     metalObject = [device newBufferWithLength:desc.length options:options];
   }
+  if (!metalObject) {
+    Result::setResult(outResult, Result::Code::RuntimeError, "Failed to allocate Metal buffer");
+    return nil;
+  }
   metalObject.label = [NSString stringWithUTF8String:desc.debugName.c_str()];
+  Result::setOk(outResult);
   return metalObject;
 }
 
@@ -292,7 +356,38 @@ id<MTLTexture> createIOSurfaceBackedTexture(id<MTLDevice> device,
   Result::setOk(outResult);
   return metalObject;
 }
+
+// A buffer can't be memoryless, and Buffer::upload() writes through [buffer contents], which is nil
+// for private storage. A Memoryless buffer gets Managed storage, which is Shared on iOS and tvOS.
+MTLResourceOptions toBufferResourceStorageMode(ResourceStorage storage) {
+  const ResourceStorage bufferStorage =
+      storage == ResourceStorage::Memoryless ? ResourceStorage::Managed : storage;
+  return Device::toMTLResourceStorageMode(bufferStorage, /*supportsMemoryless=*/false);
+}
+
+// The dynamic libraries that pipelines created from `stages` link, or nil when there are none.
+NSArray<id<MTLDynamicLibrary>>* preloadedLibraries(const IShaderStages& stages)
+    API_AVAILABLE(macos(12.0), ios(15.0)) {
+  const auto& libraries = static_cast<const ShaderStages&>(stages).getLinkedLibraries();
+  if (libraries.empty()) {
+    return nil;
+  }
+  NSMutableArray<id<MTLDynamicLibrary>>* metalLibraries =
+      [NSMutableArray arrayWithCapacity:libraries.size()];
+  for (const auto& library : libraries) {
+    [metalLibraries addObject:library->get()];
+  }
+  return metalLibraries;
+}
 } // namespace
+
+id<MTLCommandQueue> Device::getBufferInitQueue() const {
+  if (mostRecentCommandQueue_) {
+    return static_cast<CommandQueue&>(*mostRecentCommandQueue_).get();
+  }
+  std::call_once(bufferInitQueueFlag_, [this] { bufferInitQueue_ = [device_ newCommandQueue]; });
+  return bufferInitQueue_;
+}
 
 std::unique_ptr<IBuffer> Device::createBuffer( // NOLINT(bugprone-exception-escape)
     const BufferDesc& desc,
@@ -304,20 +399,20 @@ std::unique_ptr<IBuffer> Device::createBuffer( // NOLINT(bugprone-exception-esca
   if (desc.hint & BufferDesc::BufferAPIHintBits::NoCopy) {
     return createBufferNoCopy(desc, outResult);
   }
-  const MTLResourceOptions storage = toMTLResourceStorageMode(desc.storage);
+  const MTLResourceOptions storage = toBufferResourceStorageMode(desc.storage);
   const MTLResourceOptions options = MTLResourceCPUCacheModeDefaultCache | storage;
 
-//  id<MTLBuffer> metalObject = createMetalBuffer(device_, desc, options);
-    id<MTLBuffer> metalObject = nil;
-    if (desc.data != nullptr) {
-      metalObject = [device_ newBufferWithBytes:desc.data length:desc.length options:options];
-    } else {
-      metalObject = [device_ newBufferWithLength:desc.length options:options];
-    }
-    metalObject.label = [NSString stringWithUTF8String:desc.debugName.c_str()];
-    
-  std::unique_ptr<IBuffer> resource = std::make_unique<Buffer>(
-      std::move(metalObject), options, desc.hint, 0 /* No accepted hints */, desc.type);
+  id<MTLBuffer> metalObject =
+      createMetalBuffer(device_, getBufferInitQueue(), desc, options, outResult);
+  if (!metalObject) {
+    return nullptr;
+  }
+  std::unique_ptr<IBuffer> resource = std::make_unique<Buffer>(std::move(metalObject),
+                                                               options,
+                                                               desc.hint,
+                                                               0 /* No accepted hints */,
+                                                               desc.type,
+                                                               desc.length);
   if (hasResourceTracker()) {
     resource->initResourceTracker(getResourceTracker(), desc.debugName);
   }
@@ -329,17 +424,21 @@ std::unique_ptr<IBuffer> Device::createRingBuffer( // NOLINT(bugprone-exception-
     const BufferDesc& desc,
     Result* outResult) const noexcept {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
-  const MTLResourceOptions storage = toMTLResourceStorageMode(desc.storage);
+  const MTLResourceOptions storage = toBufferResourceStorageMode(desc.storage);
   const MTLResourceOptions options = MTLResourceCPUCacheModeDefaultCache | storage;
 
   // Create a ring of buffers
   std::vector<id<MTLBuffer>> bufferRing;
   for (size_t i = 0; i < bufferSyncManager_->getMaxInflightBuffers(); i++) {
-    id<MTLBuffer> metalObject = createMetalBuffer(device_, desc, options);
+    id<MTLBuffer> metalObject =
+        createMetalBuffer(device_, getBufferInitQueue(), desc, options, outResult);
+    if (!metalObject) {
+      return nullptr;
+    }
     bufferRing.push_back(metalObject);
   }
   std::unique_ptr<IBuffer> resource = std::make_unique<RingBuffer>(
-      std::move(bufferRing), options, bufferSyncManager_, desc.hint, desc.type);
+      std::move(bufferRing), options, bufferSyncManager_, desc.hint, desc.type, desc.length);
 
   if (hasResourceTracker()) {
     resource->initResourceTracker(getResourceTracker(), desc.debugName);
@@ -351,7 +450,7 @@ std::unique_ptr<IBuffer> Device::createRingBuffer( // NOLINT(bugprone-exception-
 std::unique_ptr<IBuffer> Device::createBufferNoCopy(const BufferDesc& desc,
                                                     Result* outResult) const {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
-  const MTLResourceOptions storage = toMTLResourceStorageMode(desc.storage);
+  const MTLResourceOptions storage = toBufferResourceStorageMode(desc.storage);
 
   using Deallocator = void (^)(void*, NSUInteger);
   const Deallocator deallocator = nil;
@@ -383,27 +482,41 @@ std::shared_ptr<ISamplerState> Device::createSamplerState(const SamplerStateDesc
  * for dimensions, layers, samples, and mip levels. Rejects
  * array textures unless type is TwoDArray, and rejects
  * exportable textures. For multisample textures, mip level
- * count is forced to 1.
+ * count is forced to 1. Multisample textures use Private
+ * storage: Metal rejects multisample textures with Shared
+ * or Managed storage in `validateWithDevice:`, which aborts
+ * the process instead of returning an error, so a descriptor
+ * that does not already request Private/Memoryless storage
+ * is upgraded rather than handed to Metal unchanged. An unsupported
+ * sample count is rejected with `Unsupported` for the same
+ * reason.
  *
  * @param[in] desc Texture descriptor specifying format,
  *        dimensions, usage, storage, and other properties.
  * @param[out] outResult Optional error reporting. Set to
- *        Unsupported for invalid format or array type
- *        mismatch, Unimplemented for exportable textures,
- *        or RuntimeError if Metal texture allocation fails.
+ *        ArgumentInvalid for usage and storage combinations
+ *        rejected by validateTextureDesc(), Unsupported for
+ *        invalid format or array type mismatch, Unimplemented
+ *        for exportable textures, or RuntimeError if Metal
+ *        texture allocation fails.
  * @return The created texture, or nullptr on failure.
  */
 std::shared_ptr<ITexture> Device::createTexture( // NOLINT(bugprone-exception-escape)
     const TextureDesc& desc,
     Result* outResult) const noexcept {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
-  return createTexture(TextureNative::kMetal, desc, outResult);    
+  return createTexture(TextureNative::kMetal, desc, outResult);
 }
 
 std::shared_ptr<ITexture> Device::createTexture( // NOLINT(bugprone-exception-escape)
-    TextureNative nativeType, 
+    TextureNative nativeType,
     const TextureDesc& desc,
-    Result* outResult) const noexcept {    
+    Result* outResult) const noexcept {
+  const Result validation = validateTextureDesc(desc);
+  if (!validation.isOk()) {
+    Result::setResult(outResult, validation);
+    return nullptr;
+  }
   const auto sanitized = sanitize(desc);
   if (desc.numLayers > 1 && desc.type != TextureType::TwoDArray) {
     Result::setResult(outResult,
@@ -444,25 +557,45 @@ std::shared_ptr<ITexture> Device::createTexture( // NOLINT(bugprone-exception-es
   metalDesc.sampleCount = 1;
   if (metalDesc.textureType == MTLTextureType2DMultisample) {
     metalDesc.mipmapLevelCount = 1;
-    if (sanitized.numSamples > 0) {
-      IGL_DEBUG_ASSERT([device_ supportsTextureSampleCount:sanitized.numSamples]);
-      metalDesc.sampleCount = sanitized.numSamples;
+    if (![device_ supportsTextureSampleCount:sanitized.numSamples]) {
+      Result::setResult(outResult,
+                        Result::Code::Unsupported,
+                        "Device does not support the requested texture sample count");
+      return nullptr;
     }
+    metalDesc.sampleCount = sanitized.numSamples;
   }
 #if TARGET_OS_OSX
   // MTLTextureType2DMultisampleArray not available in iOS
   if (@available(macOS 10.14, *)) {
     if (metalDesc.textureType == MTLTextureType2DMultisampleArray) {
       metalDesc.mipmapLevelCount = 1;
+      if (![device_ supportsTextureSampleCount:sanitized.numSamples]) {
+        Result::setResult(outResult,
+                          Result::Code::Unsupported,
+                          "Device does not support the requested texture sample count");
+        return nullptr;
+      }
+      metalDesc.sampleCount = sanitized.numSamples;
     }
   }
 #endif
+  const bool supportsMemoryless = deviceFeatureSet_.supportsMemorylessTextures();
   metalDesc.usage = Texture::toMTLTextureUsage(sanitized.usage);
-  metalDesc.storageMode = toMTLStorageMode(sanitized.storage);
+  // Metal rejects multisample textures with Shared or Managed storage. Upgrade any other
+  // requested storage (including the default Invalid, which maps to Shared/Managed) to Private,
+  // matching how `toMTLStorageMode()` falls back to Private for Memoryless textures on devices
+  // without tile memory.
+  const ResourceStorage textureStorage = sanitized.numSamples > 1 &&
+                                                 sanitized.storage != ResourceStorage::Private &&
+                                                 sanitized.storage != ResourceStorage::Memoryless
+                                             ? ResourceStorage::Private
+                                             : sanitized.storage;
+  metalDesc.storageMode = toMTLStorageMode(textureStorage, supportsMemoryless);
 
-  metalDesc.resourceOptions =
-      MTLResourceCPUCacheModeDefaultCache | toMTLResourceStorageMode(sanitized.storage);
-        
+  metalDesc.resourceOptions = MTLResourceCPUCacheModeDefaultCache |
+                              toMTLResourceStorageMode(textureStorage, supportsMemoryless);
+
   id<MTLTexture> metalObject = nil;
   IOSurfaceRef ioSurface = nullptr;
 
@@ -494,8 +627,9 @@ std::shared_ptr<ITexture> Device::createTexture( // NOLINT(bugprone-exception-es
     return nullptr;
   }
   metalObject.label = [NSString stringWithUTF8String:desc.debugName.c_str()];
-  auto iglObject = std::make_shared<Texture>(metalObject, *this, desc.mipmapGeneration);
-  iglObject->iosurface_ = ioSurface; 
+  auto iglObject = std::make_shared<Texture>(
+      metalObject, *this, desc.mipmapGeneration, sanitized.usage, textureStorage);
+  iglObject->iosurface_ = ioSurface;
   if (bindlessResources_ && sanitized.storage != ResourceStorage::Memoryless) {
     iglObject->setBindlessTextureId(bindlessResources_.get(),
                                     bindlessResources_->addTexture(iglObject->get()));
@@ -738,6 +872,11 @@ std::shared_ptr<IComputePipelineState> Device::createComputePipeline(
   MTLComputePipelineDescriptor* descriptor = [[MTLComputePipelineDescriptor alloc] init];
   descriptor.computeFunction =
       static_cast<ShaderModule*>(desc.shaderStages->getComputeModule().get())->get();
+  if (@available(macOS 12.0, iOS 15.0, *)) {
+    if (NSArray<id<MTLDynamicLibrary>>* libraries = preloadedLibraries(*desc.shaderStages)) {
+      descriptor.preloadedLibraries = libraries;
+    }
+  }
   MTLComputePipelineReflection* reflection = nil;
   id<MTLComputePipelineState> metalObject =
       [device_ newComputePipelineStateWithDescriptor:descriptor
@@ -852,6 +991,13 @@ std::shared_ptr<IRenderPipelineState> Device::createTraditionalRenderPipeline(
     metalDesc.fragmentFunction = fragmentFunc->get();
   }
 
+  if (@available(macOS 12.0, iOS 15.0, *)) {
+    if (NSArray<id<MTLDynamicLibrary>>* libraries = preloadedLibraries(*desc.shaderStages)) {
+      metalDesc.vertexPreloadedLibraries = libraries;
+      metalDesc.fragmentPreloadedLibraries = libraries;
+    }
+  }
+
   // Framebuffer
   for (uint32_t i = 0; i < desc.targetDesc.colorAttachments.size(); ++i) {
     const auto& src = desc.targetDesc.colorAttachments[i];
@@ -954,6 +1100,12 @@ std::shared_ptr<IRenderPipelineState> Device::createMeshRenderPipeline(
           outResult, Result::Code::ArgumentInvalid, "Shader stages not for mesh render");
       return nullptr;
     }
+    // MTLMeshRenderPipelineDescriptor has no preloaded libraries.
+    if (!static_cast<const ShaderStages&>(*desc.shaderStages).getLinkedLibraries().empty()) {
+      Result::setResult(
+          outResult, Result::Code::Unsupported, "Mesh pipelines cannot link dynamic libraries");
+      return nullptr;
+    }
 
     // Mesh shader is required
     auto meshModule = desc.shaderStages->getMeshModule();
@@ -988,7 +1140,7 @@ std::shared_ptr<IRenderPipelineState> Device::createMeshRenderPipeline(
     // Framebuffer
     for (uint32_t i = 0; i < desc.targetDesc.colorAttachments.size(); ++i) {
       const auto& src = desc.targetDesc.colorAttachments[i];
-      if (igl::TextureFormat::Invalid == src.textureFormat) {
+      if (TextureFormat::Invalid == src.textureFormat) {
         continue;
       }
 
@@ -1376,21 +1528,20 @@ size_t Device::getGPUMemoryUsage() const {
   return [device_ currentAllocatedSize];
 }
 
-MTLStorageMode Device::toMTLStorageMode(ResourceStorage storage) {
+MTLStorageMode Device::toMTLStorageMode(ResourceStorage storage, bool supportsMemoryless) {
   switch (storage) {
   case ResourceStorage::Private:
     return MTLStorageModePrivate;
   case ResourceStorage::Shared:
     return MTLStorageModeShared;
+  case ResourceStorage::Memoryless:
+    return supportsMemoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
 #if IGL_PLATFORM_MACOSX || IGL_PLATFORM_MACCATALYST
   case ResourceStorage::Managed:
-  case ResourceStorage::Memoryless:
   case ResourceStorage::Invalid:
   default:
     return MTLStorageModeManaged;
 #else
-  case ResourceStorage::Memoryless:
-    return MTLStorageModeMemoryless;
   case ResourceStorage::Managed:
   case ResourceStorage::Invalid:
   default:
@@ -1399,21 +1550,21 @@ MTLStorageMode Device::toMTLStorageMode(ResourceStorage storage) {
   }
 }
 
-MTLResourceOptions Device::toMTLResourceStorageMode(ResourceStorage storage) {
+MTLResourceOptions Device::toMTLResourceStorageMode(ResourceStorage storage,
+                                                    bool supportsMemoryless) {
   switch (storage) {
   case ResourceStorage::Private:
     return MTLResourceStorageModePrivate;
   case ResourceStorage::Shared:
     return MTLResourceStorageModeShared;
+  case ResourceStorage::Memoryless:
+    return supportsMemoryless ? MTLResourceStorageModeMemoryless : MTLResourceStorageModePrivate;
 #if IGL_PLATFORM_MACOSX || IGL_PLATFORM_MACCATALYST
   case ResourceStorage::Managed:
-  case ResourceStorage::Memoryless:
   case ResourceStorage::Invalid:
   default:
     return MTLResourceStorageModeManaged;
 #else
-  case ResourceStorage::Memoryless:
-    return MTLResourceStorageModeMemoryless;
   case ResourceStorage::Managed:
   case ResourceStorage::Invalid:
   default:
@@ -1423,6 +1574,7 @@ MTLResourceOptions Device::toMTLResourceStorageMode(ResourceStorage storage) {
 }
 
 std::shared_ptr<ICommandQueue> Device::getMostRecentCommandQueue() const noexcept {
+  const std::lock_guard<std::mutex> lock(mostRecentCommandQueueMutex_);
   return mostRecentCommandQueue_;
 }
 

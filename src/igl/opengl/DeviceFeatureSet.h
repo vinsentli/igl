@@ -7,7 +7,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <igl/DeviceFeatures.h>
@@ -32,6 +36,8 @@ enum class Extensions {
   DiscardFramebuffer,         // GL_EXT_discard_framebuffer is supported
   Es2Compatibility,           // GL_ARB_ES2_compatibility is supported
   DrawBuffers,                // GL_EXT_draw_buffers is supported
+  DrawBuffersIndexedExt,      // GL_EXT_draw_buffers_indexed is supported
+  DrawBuffersIndexedOes,      // GL_OES_draw_buffers_indexed is supported
   FramebufferBlit,            // GL_EXT_framebuffer_blit is supported
   FramebufferObject,          // GL_ARB_framebuffer_object is supported
   InvalidateSubdata,          // GL_ARB_invalidate_subdata is supported
@@ -44,6 +50,7 @@ enum class Extensions {
   MultiViewMultiSample,       // GL_OVR_multiview_multisampled_render_to_texture is supported
   PolygonOffsetClamp,         // GL_ARB_polygon_offset_clamp is supported
   RequiredInternalFormat,     // GL_OES_required_internalformat is supported
+  ShaderFramebufferFetch,     // GL_EXT_shader_framebuffer_fetch is supported (not _non_coherent)
   ShaderImageLoadStore,       // GL_EXT_shader_image_load_store is supported
   Srgb,                       // GL_EXT_sRGB is supported
   SrgbWriteControl,           // GL_EXT_sRGB_write_control is supported
@@ -72,10 +79,14 @@ enum class InternalFeatures {
   DebugMessage,              // Debug messages and group markers are supported
   DebugMessageCallback,      // Debug message callbacks are supported
   DrawArraysIndirect,        // glDrawArraysIndirect is supported
+  DrawBuffersIndexed,        // glColorMaski, glEnablei and glBlend*Separatei are supported
   MultiDrawIndirect,         // glMultiDrawArraysIndirect is supported
+  // GL_EXT_multisampled_render_to_texture or the IMG version works
+  MultisampledRenderToTexture,
   FramebufferBlit,           // BlitFramebuffer is supported
   FramebufferObject,         // Framebuffer objects are supported
   GetStringi,                // GetStringi is supported
+  InternalFormatQuery,       // glGetInternalformativ is supported
   InvalidateFramebuffer,     // glInvalidateFramebuffer is supported
   MapBuffer,                 // glMapBuffer is supported
   PackRowLength,             // GL_PACK_ROW_LENGTH is supported with glPixelStorei
@@ -173,6 +184,7 @@ enum class InternalRequirement {
   Depth24Stencil8Unsized,
   Depth32Unsized,
   DrawBuffersExtReq,
+  DrawBuffersIndexedExtReq,
   FramebufferBlitExtReq,
   InvalidateFramebufferExtReq,
   MapBufferExtReq,
@@ -201,6 +213,69 @@ enum class GpuTimerTier : uint32_t {
 /// Exposed as a free function for unit testing without a GL context.
 [[nodiscard]] GpuTimerTier classifyGpuTimerTier(const char* IGL_NULLABLE renderer,
                                                 const char* IGL_NULLABLE vendor);
+
+/// Environment variable read by getGpuTimerTierDebugOverride().
+inline constexpr const char* IGL_NONNULL kGpuTimerTierOverrideEnvVar =
+    "IGL_GPU_TIMER_TIER_OVERRIDE";
+
+/// Parses a timer-tier override: "full", "conservative" or "disabled". Anything else, including
+/// null, is no override.
+[[nodiscard]] std::optional<GpuTimerTier> parseGpuTimerTierOverride(const char* IGL_NULLABLE value);
+
+/// The timer tier set in kGpuTimerTierOverrideEnvVar, for on-device GPU performance measurement in
+/// debug builds. When set, DeviceFeatureSet::getGpuTimerTier() returns it in place of the
+/// GL_RENDERER / GL_VENDOR classification, so timer queries can be re-enabled on a GPU that
+/// classifyGpuTimerTier() disables. Always std::nullopt when IGL_DEBUG is 0, so release builds use
+/// the classification. An environment variable is used because each shared library that links IGL
+/// statically has its own copy of any static state; the process environment is shared by all of
+/// them.
+[[nodiscard]] std::optional<GpuTimerTier> getGpuTimerTierDebugOverride();
+
+/// Returns true if applyGpuTimerTierOverride() keeps the GPU with these raw GL_RENDERER /
+/// GL_VENDOR strings Disabled, in every build. These are the GPUs whose timer queries kept
+/// crashing in production after classifyGpuTimerTier() was in place: Mali-T (SEV S647462; it fell
+/// through to the 64-slot tier), Samsung Xclipse (crashed at 32 slots) and Mali-G600 and newer,
+/// Immortalis and Mali-G1 (crashed at 64 slots after the later root-cause fixes). PowerVR Rogue
+/// GE8, Rogue GX and SGX are also excluded, as a precaution that this crash record does not
+/// require: Rogue GE8's recorded crashes predate the classification, and Rogue GX and SGX were
+/// disabled with no recorded crash. A null `renderer` or `vendor` is excluded too, because the GPU
+/// cannot be identified.
+///
+/// The override reaches the other GPUs that classifyGpuTimerTier() disables, Mali-G31 to Mali-G68
+/// and Adreno below 620. Their timer queries also crashed in production (SEV S638750: with about
+/// 128 timer queries allocated, the driver corrupted its state and the next draw crashed), and the
+/// classification has disabled them since. A caller that creates two 64-slot pools at the Full
+/// tier allocates that many queries again, so a run on these GPUs can crash. The override is for
+/// lab performance runs only: it is off unless the caller opts in, and a caller must not let a
+/// release build turn it on. Exposed as a free function for unit testing without a GL context.
+[[nodiscard]] bool isExcludedFromGpuTimerTierOverride(const char* IGL_NULLABLE renderer,
+                                                      const char* IGL_NULLABLE vendor);
+
+/// The timer tier for a caller that opts in to `tierOverride` for on-device GPU performance
+/// measurement, on the GPU with these raw GL_RENDERER / GL_VENDOR strings: `tierOverride`, except
+/// Disabled when isExcludedFromGpuTimerTierOverride() is true. Exposed as a free function for unit
+/// testing without a GL context.
+[[nodiscard]] GpuTimerTier applyGpuTimerTierOverride(GpuTimerTier tierOverride,
+                                                     const char* IGL_NULLABLE renderer,
+                                                     const char* IGL_NULLABLE vendor);
+
+/// Returns true if the GPU with these raw GL_RENDERER / GL_VENDOR strings advertises
+/// GL_EXT_shader_framebuffer_fetch but its driver breaks it, as the Adreno 500 series does.
+/// Exposed as a free function for unit testing without a GL context.
+[[nodiscard]] bool hasBrokenFramebufferFetch(const char* IGL_NULLABLE renderer,
+                                             const char* IGL_NULLABLE vendor);
+
+/// Returns true if the GPU with these raw GL_RENDERER / GL_VENDOR strings advertises
+/// GL_EXT_multisampled_render_to_texture but its driver renders incorrectly with it, as the
+/// Adreno 4xx, 5xx, 615 and 620 do.
+/// Exposed as a free function for unit testing without a GL context.
+[[nodiscard]] bool hasBrokenMultisampledRenderToTexture(const char* IGL_NULLABLE renderer,
+                                                        const char* IGL_NULLABLE vendor);
+
+/// Returns true if `extensions`, a space-separated GL_EXTENSIONS string, lists `extension` as a
+/// whole token. Unlike a substring search, GL_EXT_foo does not match GL_EXT_foo_bar.
+/// Exposed as a free function for unit testing without a GL context.
+[[nodiscard]] bool containsExtensionToken(std::string_view extensions, std::string_view extension);
 
 class DeviceFeatureSet final {
  public:
@@ -231,8 +306,14 @@ class DeviceFeatureSet final {
 
   bool getFeatureLimits(DeviceFeatureLimits featureLimits, size_t& result) const;
 
-  /// Returns the GPU timer tier based on GL_RENDERER / GL_VENDOR.
+  /// Returns the GPU timer tier based on GL_RENDERER / GL_VENDOR, or the debug override from
+  /// getGpuTimerTierDebugOverride() when one is set. Disabled without a timer query extension.
   [[nodiscard]] GpuTimerTier getGpuTimerTier() const;
+
+  /// getGpuTimerTier() for a caller that opts in to `tierOverride`: applyGpuTimerTierOverride() in
+  /// place of the classification and of the debug override. Disabled without a timer query
+  /// extension.
+  [[nodiscard]] GpuTimerTier getGpuTimerTierWithOverride(GpuTimerTier tierOverride) const;
 
   /// Convenience: static_cast<uint32_t>(getGpuTimerTier()).
   [[nodiscard]] uint32_t getTimerQueryMaxSlots() const;
@@ -246,6 +327,8 @@ class DeviceFeatureSet final {
  private:
   ICapabilities::TextureFormatCapabilities getCompressedTextureCapabilities() const;
   bool isExtensionSupported(Extensions extension) const;
+  // Unlike isSupported(), never matches an extension whose name only starts with `extensionName`.
+  bool isSupportedExact(const std::string& extensionName) const;
   bool isFeatureSupported(DeviceFeatures feature) const;
   bool isFeatureSupportedTextureGroup(DeviceFeatures feature) const;
   bool isFeatureSupportedMiscGroup(DeviceFeatures feature) const;
@@ -288,16 +371,20 @@ class DeviceFeatureSet final {
 
   std::unordered_set<std::string> supportedExtensions_;
   std::string extensions_;
+  // The caches fill lazily on first query, and objects created on a shared context query its
+  // feature set from every thread that uses them, so each cache is safe to fill concurrently. A
+  // value bit is published before its initialized bit.
+  mutable std::mutex textureCapabilityCacheMutex_;
   mutable std::unordered_map<TextureFormat, ICapabilities::TextureFormatCapabilities>
       textureCapabilityCache_;
-  mutable uint64_t extensionCache_ = 0;
-  mutable uint64_t extensionCacheInitialized_ = 0;
-  mutable uint64_t featureCache_ = 0;
-  mutable uint64_t featureCacheInitialized_ = 0;
-  mutable uint32_t internalFeatureCache_ = 0;
-  mutable uint32_t internalFeatureCacheInitialized_ = 0;
-  mutable uint64_t textureFeatureCache_ = 0;
-  mutable uint64_t textureFeatureCacheInitialized_ = 0;
+  mutable std::atomic<uint64_t> extensionCache_{0};
+  mutable std::atomic<uint64_t> extensionCacheInitialized_{0};
+  mutable std::atomic<uint64_t> featureCache_{0};
+  mutable std::atomic<uint64_t> featureCacheInitialized_{0};
+  mutable std::atomic<uint32_t> internalFeatureCache_{0};
+  mutable std::atomic<uint32_t> internalFeatureCacheInitialized_{0};
+  mutable std::atomic<uint64_t> textureFeatureCache_{0};
+  mutable std::atomic<uint64_t> textureFeatureCacheInitialized_{0};
   int32_t numProgramBinayFormats_ = -1;
   IContext& glContext_;
   GLVersion version_ = GLVersion::NotAvailable;

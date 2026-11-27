@@ -7,8 +7,9 @@
 
 #include "VulkanImmediateCommands.h"
 
+#include <algorithm>
+#include <array>
 #include <type_traits>
-#include <utility>
 #include <igl/vulkan/Common.h>
 
 namespace igl::vulkan {
@@ -19,8 +20,10 @@ VulkanImmediateCommands::VulkanImmediateCommands(const VulkanFunctionTable& vf,
                                                  VkDevice device,
                                                  uint32_t queueFamilyIndex,
                                                  bool exportableFences,
-                                                 bool useTimelineSemaphoreAndSynchronization2,
-                                                 const char* debugName) :
+                                                 bool useTimelineSemaphore,
+                                                 bool useSynchronization2,
+                                                 const char* debugName,
+                                                 bool chainSubmitsWithSemaphores) :
   vf_(vf),
   device_(device),
   debugName_(debugName),
@@ -31,17 +34,28 @@ VulkanImmediateCommands::VulkanImmediateCommands(const VulkanFunctionTable& vf,
       .stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       .deviceIndex = 0UL,
   }),
-  useTimelineSemaphoreAndSynchronization2_(useTimelineSemaphoreAndSynchronization2) {
+  useTimelineSemaphore_(useTimelineSemaphore),
+  useTimelineSemaphoreAndSynchronization2_(useTimelineSemaphore && useSynchronization2),
+  chainSubmitsWithSemaphores_(chainSubmitsWithSemaphores) {
   IGL_PROFILER_FUNCTION();
 
   vf_.vkGetDeviceQueue(device_, queueFamilyIndex, 0, &queue_);
 
-  VK_ASSERT(ivkCreateCommandPool(&vf_,
-                                 device_,
-                                 VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
-                                     VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-                                 queueFamilyIndex,
-                                 &commandPool_));
+  initResult_ = ivkCreateCommandPool(&vf_,
+                                     device_,
+                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
+                                         VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                                     queueFamilyIndex,
+                                     &commandPool_);
+  if (initResult_ != VK_SUCCESS) {
+    // The handle a failed `vkCreateCommandPool()` writes is undefined: the destructor must not use
+    // it.
+    commandPool_ = VK_NULL_HANDLE;
+    IGL_LOG_ERROR("VulkanImmediateCommands (%s): cannot create the command pool (VkResult %d)\n",
+                  debugName,
+                  static_cast<int>(initResult_));
+    return;
+  }
 
   ivkSetDebugObjectName(&vf_,
                         device,
@@ -60,7 +74,24 @@ VulkanImmediateCommands::VulkanImmediateCommands(const VulkanFunctionTable& vf,
                     IGL_FORMAT("Fence: commandBuffer #{}", i).c_str()),
         VulkanSemaphore(
             vf_, device_, false, IGL_FORMAT("Semaphore: {} ({})", debugName, i).c_str()));
-    VK_ASSERT(ivkAllocateCommandBuffer(&vf_, device_, commandPool_, &buffers_[i].cmdBufAllocated));
+    // A row that cannot be created ends the construction: the rows made so far, and the pool, are
+    // destroyed by the destructor, and `valid()` is false.
+    initResult_ = buffers_[i].fence.initResult();
+    if (initResult_ == VK_SUCCESS) {
+      initResult_ = buffers_[i].semaphore.initResult();
+    }
+    if (initResult_ == VK_SUCCESS) {
+      initResult_ =
+          ivkAllocateCommandBuffer(&vf_, device_, commandPool_, &buffers_[i].cmdBufAllocated);
+    }
+    if (initResult_ != VK_SUCCESS) {
+      IGL_LOG_ERROR(
+          "VulkanImmediateCommands (%s): cannot create command buffer row %u (VkResult %d)\n",
+          debugName,
+          i,
+          static_cast<int>(initResult_));
+      return;
+    }
     ivkSetDebugObjectName(&vf_,
                           device_,
                           VK_OBJECT_TYPE_COMMAND_BUFFER,
@@ -68,6 +99,7 @@ VulkanImmediateCommands::VulkanImmediateCommands(const VulkanFunctionTable& vf,
                           IGL_FORMAT("Command Buffer: {} ({})", debugName, i).c_str());
     buffers_[i].handle.bufferIndex = i;
   }
+  IGL_DEBUG_ASSERT(buffers_.size() == kMaxCommandBuffers);
 }
 
 VulkanImmediateCommands::~VulkanImmediateCommands() {
@@ -80,7 +112,8 @@ void VulkanImmediateCommands::purge() {
   IGL_PROFILER_FUNCTION();
 
   for (auto& buf : buffers_) {
-    if (buf.cmdBuf == VK_NULL_HANDLE || buf.isEncoding) {
+    IGL_DEBUG_ASSERT(rowAgreesWithWrapper(buf));
+    if (buf.state != RowState::Submitted) {
       continue;
     }
 
@@ -89,12 +122,10 @@ void VulkanImmediateCommands::purge() {
     if (result == VK_SUCCESS) {
       VK_ASSERT(vf_.vkResetCommandBuffer(buf.cmdBuf, VkCommandBufferResetFlags{0}));
       VK_ASSERT(vf_.vkResetFences(device_, 1, &buf.fence.vkFence_));
-      buf.cmdBuf = VK_NULL_HANDLE;
+      setRowState(buf, RowState::Free);
       numAvailableCommandBuffers_++;
-    } else {
-      if (result != VK_TIMEOUT) {
-        VK_ASSERT(result);
-      }
+    } else if (result != VK_TIMEOUT && !checkDeviceLost(result)) {
+      VK_ASSERT(result);
     }
   }
 }
@@ -116,7 +147,8 @@ const VulkanImmediateCommands::CommandBufferWrapper& VulkanImmediateCommands::ac
 
   // we are ok with any available buffer
   for (auto& buf : buffers_) {
-    if (buf.cmdBuf == VK_NULL_HANDLE) {
+    IGL_DEBUG_ASSERT(rowAgreesWithWrapper(buf));
+    if (buf.state == RowState::Free) {
       current = &buf;
       break;
     }
@@ -132,8 +164,7 @@ const VulkanImmediateCommands::CommandBufferWrapper& VulkanImmediateCommands::ac
   current->handle.submitId = submitCounter_;
   numAvailableCommandBuffers_--;
 
-  current->cmdBuf = current->cmdBufAllocated;
-  current->isEncoding = true;
+  setRowState(*current, RowState::Encoding);
   current->fd = -1;
 
   const VkCommandBufferBeginInfo bi = {
@@ -141,6 +172,26 @@ const VulkanImmediateCommands::CommandBufferWrapper& VulkanImmediateCommands::ac
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   VK_ASSERT(vf_.vkBeginCommandBuffer(current->cmdBuf, &bi));
+
+  if (!chainSubmitsWithSemaphores_) {
+    // Orders this command buffer after all work submitted earlier to the queue, which is what the
+    // submit-semaphore chain provides otherwise.
+    const VkMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    vf_.vkCmdPipelineBarrier(current->cmdBuf,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
+  }
 
   nextSubmitHandle_ = current->handle;
   return *current;
@@ -151,7 +202,7 @@ VkResult VulkanImmediateCommands::wait(const SubmitHandle handle, uint64_t timeo
     return VK_SUCCESS;
   }
 
-  if (!IGL_DEBUG_VERIFY(!buffers_[handle.bufferIndex].isEncoding)) {
+  if (!IGL_DEBUG_VERIFY(buffers_[handle.bufferIndex].state != RowState::Encoding)) {
     // we are waiting for a buffer which has not been submitted - this is probably a logic error
     // somewhere in the calling code
     return (VkResult)VK_ERROR_UNKNOWN;
@@ -167,6 +218,7 @@ VkResult VulkanImmediateCommands::wait(const SubmitHandle handle, uint64_t timeo
   }
 
   if (fenceResult != VK_SUCCESS) {
+    checkDeviceLost(fenceResult);
     IGL_LOG_ERROR_ONCE(
         "VulkanImmediateCommands::wait - Waiting for command buffer fence failed with error %i",
         static_cast<int>(fenceResult));
@@ -186,13 +238,17 @@ void VulkanImmediateCommands::waitAll() {
   uint32_t numFences = 0;
 
   for (const auto& buf : buffers_) {
-    if (buf.cmdBuf != VK_NULL_HANDLE && !buf.isEncoding) {
+    IGL_DEBUG_ASSERT(rowAgreesWithWrapper(buf));
+    if (buf.state == RowState::Submitted) {
       fences[numFences++] = buf.fence.vkFence_;
     }
   }
 
   if (numFences) {
-    VK_ASSERT(vf_.vkWaitForFences(device_, numFences, fences, VK_TRUE, UINT64_MAX));
+    const VkResult result = vf_.vkWaitForFences(device_, numFences, fences, VK_TRUE, UINT64_MAX);
+    if (!checkDeviceLost(result)) {
+      VK_ASSERT(result);
+    }
   }
 
   purge();
@@ -219,8 +275,9 @@ bool VulkanImmediateCommands::isReady(const SubmitHandle handle) const {
   }
 
   const CommandBufferWrapper& buf = buffers_[handle.bufferIndex];
+  IGL_DEBUG_ASSERT(rowAgreesWithWrapper(buf));
 
-  if (buf.cmdBuf == VK_NULL_HANDLE) {
+  if (buf.state == RowState::Free) {
     // already recycled and not yet reused
     return true;
   }
@@ -230,18 +287,73 @@ bool VulkanImmediateCommands::isReady(const SubmitHandle handle) const {
     return true;
   }
 
-  return vf_.vkWaitForFences(device_, 1, &buf.fence.vkFence_, VK_TRUE, 0) == VK_SUCCESS;
+  const VkResult result = vf_.vkWaitForFences(device_, 1, &buf.fence.vkFence_, VK_TRUE, 0);
+  checkDeviceLost(result);
+  return result == VK_SUCCESS;
+}
+
+void VulkanImmediateCommands::setRowState(CommandBufferWrapper& wrapper, RowState state) noexcept {
+  if (state == RowState::Submitted && wrapper.state == RowState::Free) {
+    // A stale wrapper (its row was freed): submitting it leaves the row free, and its fields, which
+    // already say so, are not touched.
+    return;
+  }
+  wrapper.state = state;
+  switch (state) {
+  case RowState::Free:
+    wrapper.cmdBuf = VK_NULL_HANDLE;
+    wrapper.isEncoding = false;
+    break;
+  case RowState::Encoding:
+    // A pool whose construction failed is never used, so every row owns a command buffer.
+    IGL_DEBUG_ASSERT(wrapper.cmdBufAllocated != VK_NULL_HANDLE);
+    wrapper.cmdBuf = wrapper.cmdBufAllocated;
+    wrapper.isEncoding = true;
+    break;
+  case RowState::Submitted:
+    wrapper.isEncoding = false;
+    break;
+  }
+}
+
+bool VulkanImmediateCommands::rowAgreesWithWrapper(const CommandBufferWrapper& wrapper) noexcept {
+  return (wrapper.state == RowState::Encoding) == wrapper.isEncoding &&
+         (wrapper.state == RowState::Free) == (wrapper.cmdBuf == VK_NULL_HANDLE);
+}
+
+bool VulkanImmediateCommands::checkDeviceLost(VkResult result) const noexcept {
+  if (result != VK_ERROR_DEVICE_LOST) {
+    return false;
+  }
+  if (!deviceLost_.exchange(true)) {
+    IGL_LOG_ERROR("VulkanImmediateCommands: the Vulkan device was lost (%s)\n", debugName_.c_str());
+  }
+  return true;
 }
 
 VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
     const CommandBufferWrapper& wrapper, VkFence signalFence) {
+  //TODO:vinsentli    
+  return submit(wrapper, VK_NULL_HANDLE);
+}
+
+VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
+    const CommandBufferWrapper& wrapper,
+    VkSemaphore presentationSemaphore,
+    VkCommandBuffer nextCmdBuf) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_SUBMIT);
 
   IGL_DEBUG_ASSERT(wrapper.isEncoding);
   VK_ASSERT(vf_.vkEndCommandBuffer(wrapper.cmdBuf));
 
-  // Reserve one backend-owned wait/signal slot in addition to injected semaphores.
-  constexpr size_t kSubmitSemaphoreCapacity = kMaxInjectedSemaphores + 1;
+  const std::array<VkCommandBuffer, 2> cmdBufs = {wrapper.cmdBuf, nextCmdBuf};
+  const uint32_t numCmdBufs = nextCmdBuf != VK_NULL_HANDLE ? 2u : 1u;
+
+  // The submission chain and presentation signals have capacity separate from injected signals.
+  constexpr size_t kSubmitSemaphoreCapacity = kMaxInjectedSemaphores + 2;
+  // Without the full chain, a submission that waits on injected semaphores still signals its chain
+  // semaphore so that the next submission is ordered after those waits.
+  const bool signalChainSemaphore = chainSubmitsWithSemaphores_ || numWaitSemaphores_ != 0;
   if (useTimelineSemaphoreAndSynchronization2_) {
     // @lint-ignore CLANGTIDY
     VkSemaphoreSubmitInfo waitSemaphores[kSubmitSemaphoreCapacity] = {};
@@ -258,22 +370,31 @@ VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
       signalSemaphores[i] = signalSemaphores_[i];
     }
     uint32_t numSignalSemaphores = numSignalSemaphores_;
-    signalSemaphores[numSignalSemaphores++] = VkSemaphoreSubmitInfo{
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = wrapper.semaphore.getVkSemaphore(),
-        .stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-    };
+    if (signalChainSemaphore) {
+      signalSemaphores[numSignalSemaphores++] = VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = wrapper.semaphore.getVkSemaphore(),
+          .stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      };
+    }
+    if (presentationSemaphore != VK_NULL_HANDLE) {
+      signalSemaphores[numSignalSemaphores++] = VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = presentationSemaphore,
+          .stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      };
+    }
 
-    const VkCommandBufferSubmitInfo bufferSI = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = wrapper.cmdBuf,
-    };
+    const std::array<VkCommandBufferSubmitInfo, 2> bufferSIs = {{
+        {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmdBufs[0]},
+        {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmdBufs[1]},
+    }};
     const VkSubmitInfo2 si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount = numWaitSemaphores,
         .pWaitSemaphoreInfos = waitSemaphores,
-        .commandBufferInfoCount = 1u,
-        .pCommandBufferInfos = &bufferSI,
+        .commandBufferInfoCount = numCmdBufs,
+        .pCommandBufferInfos = bufferSIs.data(),
         .signalSemaphoreInfoCount = numSignalSemaphores,
         .pSignalSemaphoreInfos = signalSemaphores,
     };
@@ -282,17 +403,23 @@ VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
 #if IGL_VULKAN_PRINT_COMMANDS
     IGL_LOG_INFO("%p vkQueueSubmit2KHR()\n\n", wrapper.cmdBuf);
 #endif // IGL_VULKAN_PRINT_COMMANDS
-    VK_ASSERT(vf_.vkQueueSubmit2KHR(queue_, 1u, &si, wrapper.fence.vkFence_));
+    const VkResult result = vf_.vkQueueSubmit2KHR(queue_, 1u, &si, wrapper.fence.vkFence_);
+    if (!checkDeviceLost(result)) {
+      VK_ASSERT(result);
+    }
     IGL_PROFILER_ZONE_END();
   } else {
     // @lint-ignore CLANGTIDY
     VkPipelineStageFlags waitStageMasks[kSubmitSemaphoreCapacity] = {};
     // @lint-ignore CLANGTIDY
     VkSemaphore waitSemaphores[kSubmitSemaphoreCapacity] = {};
+    std::array<uint64_t, kSubmitSemaphoreCapacity> waitValues = {};
+    std::array<uint64_t, kSubmitSemaphoreCapacity> signalValues = {};
     uint32_t numWaitSemaphores = numWaitSemaphores_;
     for (uint32_t i = 0; i < numWaitSemaphores_; ++i) {
       waitStageMasks[i] = static_cast<VkPipelineStageFlags>(waitSemaphores_[i].stageMask);
       waitSemaphores[i] = waitSemaphores_[i].semaphore;
+      waitValues[i] = waitSemaphores_[i].value;
     }
     if (lastSubmitSemaphore_.semaphore) {
       waitStageMasks[numWaitSemaphores] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -303,16 +430,31 @@ VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
     VkSemaphore signalSemaphores[kSubmitSemaphoreCapacity] = {};
     for (uint32_t i = 0; i < numSignalSemaphores_; ++i) {
       signalSemaphores[i] = signalSemaphores_[i].semaphore;
+      signalValues[i] = signalSemaphores_[i].value;
     }
     uint32_t numSignalSemaphores = numSignalSemaphores_;
-    signalSemaphores[numSignalSemaphores++] = wrapper.semaphore.vkSemaphore_;
+    if (signalChainSemaphore) {
+      signalSemaphores[numSignalSemaphores++] = wrapper.semaphore.vkSemaphore_;
+    }
+    if (presentationSemaphore != VK_NULL_HANDLE) {
+      signalSemaphores[numSignalSemaphores++] = presentationSemaphore;
+    }
+    // Values align with all semaphore entries, including zero-valued binary chain/presentation.
+    const VkTimelineSemaphoreSubmitInfo timelineInfo = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = numWaitSemaphores,
+        .pWaitSemaphoreValues = waitValues.data(),
+        .signalSemaphoreValueCount = numSignalSemaphores,
+        .pSignalSemaphoreValues = signalValues.data(),
+    };
     const VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = useTimelineSemaphore_ ? &timelineInfo : nullptr,
         .waitSemaphoreCount = numWaitSemaphores,
         .pWaitSemaphores = numWaitSemaphores ? waitSemaphores : nullptr,
         .pWaitDstStageMask = waitStageMasks,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &wrapper.cmdBuf,
+        .commandBufferCount = numCmdBufs,
+        .pCommandBuffers = cmdBufs.data(),
         .signalSemaphoreCount = numSignalSemaphores,
         .pSignalSemaphores = signalSemaphores,
     };
@@ -322,17 +464,21 @@ VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
 #if IGL_VULKAN_PRINT_COMMANDS
     IGL_LOG_INFO("%p vkQueueSubmit()\n\n", wrapper.cmdBuf);
 #endif // IGL_VULKAN_PRINT_COMMANDS
-    VK_ASSERT(vf_.vkQueueSubmit(queue_, 1u, &si, vkFence));
+    const VkResult result = vf_.vkQueueSubmit(queue_, 1u, &si, vkFence);
+    if (!checkDeviceLost(result)) {
+      VK_ASSERT(result);
+    }
     IGL_PROFILER_ZONE_END();
   }
 
-  lastSubmitSemaphore_.semaphore = wrapper.semaphore.vkSemaphore_;
+  lastSubmitSemaphore_.semaphore = signalChainSemaphore ? wrapper.semaphore.vkSemaphore_
+                                                        : VK_NULL_HANDLE;
   lastSubmitHandle_ = wrapper.handle;
   numWaitSemaphores_ = 0;
   numSignalSemaphores_ = 0;
 
   // reset
-  const_cast<CommandBufferWrapper&>(wrapper).isEncoding = false;
+  setRowState(const_cast<CommandBufferWrapper&>(wrapper), RowState::Submitted);
   submitCounter_++;
 
   if (!submitCounter_) {
@@ -354,12 +500,25 @@ void VulkanImmediateCommands::discard(const CommandBufferWrapper& wrapper) {
   }
   auto& mutableWrapper = const_cast<CommandBufferWrapper&>(wrapper);
   VK_ASSERT(vf_.vkResetCommandBuffer(mutableWrapper.cmdBuf, VkCommandBufferResetFlags{0}));
-  mutableWrapper.cmdBuf = VK_NULL_HANDLE;
-  mutableWrapper.isEncoding = false;
+  setRowState(mutableWrapper, RowState::Free);
   numAvailableCommandBuffers_++;
   numWaitSemaphores_ = 0;
   numSignalSemaphores_ = 0;
   nextSubmitHandle_ = {};
+}
+
+void VulkanImmediateCommands::release(const CommandBufferWrapper& wrapper) {
+  IGL_PROFILER_FUNCTION();
+  if (!IGL_DEBUG_VERIFY(wrapper.isEncoding)) {
+    return;
+  }
+  auto& mutableWrapper = const_cast<CommandBufferWrapper&>(wrapper);
+  VK_ASSERT(vf_.vkResetCommandBuffer(mutableWrapper.cmdBuf, VkCommandBufferResetFlags{0}));
+  setRowState(mutableWrapper, RowState::Free);
+  numAvailableCommandBuffers_++;
+  if (nextSubmitHandle_ == wrapper.handle) {
+    nextSubmitHandle_ = {};
+  }
 }
 
 bool VulkanImmediateCommands::waitSemaphore(VkSemaphore semaphore, uint64_t waitValue) {
@@ -400,17 +559,14 @@ bool VulkanImmediateCommands::signalSemaphore(VkSemaphore semaphore, uint64_t si
   return true;
 }
 
-// The returned handle may be VK_NULL_HANDLE (std::exchange yields the prior value),
-// but VkSemaphore is a Vulkan non-dispatchable handle typedef that resolves to a
-// non-pointer uint64_t on 32-bit targets, so a _Nullable/IGL_NULLABLE annotation
-// cannot be applied portably. Suppress instead.
-// @fb-only
-VkSemaphore VulkanImmediateCommands::acquireLastSubmitSemaphore() {
-  return std::exchange(lastSubmitSemaphore_.semaphore, VK_NULL_HANDLE);
-}
-
 VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::getLastSubmitHandle() const {
   return lastSubmitHandle_;
+}
+
+bool VulkanImmediateCommands::isAnyCommandBufferEncoding() const noexcept {
+  return std::any_of(buffers_.begin(), buffers_.end(), [](const CommandBufferWrapper& buf) {
+    return buf.isEncoding;
+  });
 }
 
 VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::getNextSubmitHandle() const {

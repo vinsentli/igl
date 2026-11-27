@@ -111,21 +111,21 @@ VkFormat invertRedAndBlue(VkFormat format) {
 
 VkStencilOp stencilOperationToVkStencilOp(StencilOperation op) {
   switch (op) {
-  case igl::StencilOperation::Keep:
+  case StencilOperation::Keep:
     return VK_STENCIL_OP_KEEP;
-  case igl::StencilOperation::Zero:
+  case StencilOperation::Zero:
     return VK_STENCIL_OP_ZERO;
-  case igl::StencilOperation::Replace:
+  case StencilOperation::Replace:
     return VK_STENCIL_OP_REPLACE;
-  case igl::StencilOperation::IncrementClamp:
+  case StencilOperation::IncrementClamp:
     return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
-  case igl::StencilOperation::DecrementClamp:
+  case StencilOperation::DecrementClamp:
     return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
-  case igl::StencilOperation::Invert:
+  case StencilOperation::Invert:
     return VK_STENCIL_OP_INVERT;
-  case igl::StencilOperation::IncrementWrap:
+  case StencilOperation::IncrementWrap:
     return VK_STENCIL_OP_INCREMENT_AND_WRAP;
-  case igl::StencilOperation::DecrementWrap:
+  case StencilOperation::DecrementWrap:
     return VK_STENCIL_OP_DECREMENT_AND_WRAP;
   }
   IGL_DEBUG_ASSERT_NOT_REACHED();
@@ -186,12 +186,14 @@ VkFormat textureFormatToVkFormat(TextureFormat format) {
     return VK_FORMAT_R16G16_SFLOAT;
   case TextureFormat::RG_UInt16:
     return VK_FORMAT_R16G16_UINT;
+  // Vulkan names packed components from the most significant bit, so the formats with R in bits
+  // 0-9 (GL_UNSIGNED_INT_2_10_10_10_REV, MTLPixelFormatRGB10A2Unorm) are A2B10G10R10.
   case TextureFormat::RGB10_A2_UNorm_Rev:
-    return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
-  case TextureFormat::RGB10_A2_Uint_Rev:
-    return VK_FORMAT_A2R10G10B10_UINT_PACK32;
-  case TextureFormat::BGR10_A2_Unorm:
     return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  case TextureFormat::RGB10_A2_Uint_Rev:
+    return VK_FORMAT_A2B10G10R10_UINT_PACK32;
+  case TextureFormat::BGR10_A2_Unorm:
+    return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
   case TextureFormat::B10G11R11_UFloat:
     return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
   case TextureFormat::R_F32:
@@ -328,12 +330,12 @@ VkFormat textureFormatToVkFormat(TextureFormat format) {
 
 bool isTextureFormatRGB(VkFormat format) {
   return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ||
-         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 }
 
 bool isTextureFormatBGR(VkFormat format) {
   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB ||
-         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 }
 
 // Single source of truth for sRGB <-> UNORM VkFormat pairs. isSrgbFormat(), srgbToUnorm() and
@@ -465,21 +467,21 @@ VkMemoryPropertyFlags resourceStorageToVkMemoryPropertyFlags(
 
 VkCompareOp compareFunctionToVkCompareOp(CompareFunction func) {
   switch (func) {
-  case igl::CompareFunction::Never:
+  case CompareFunction::Never:
     return VK_COMPARE_OP_NEVER;
-  case igl::CompareFunction::Less:
+  case CompareFunction::Less:
     return VK_COMPARE_OP_LESS;
-  case igl::CompareFunction::Equal:
+  case CompareFunction::Equal:
     return VK_COMPARE_OP_EQUAL;
-  case igl::CompareFunction::LessEqual:
+  case CompareFunction::LessEqual:
     return VK_COMPARE_OP_LESS_OR_EQUAL;
-  case igl::CompareFunction::Greater:
+  case CompareFunction::Greater:
     return VK_COMPARE_OP_GREATER;
-  case igl::CompareFunction::NotEqual:
+  case CompareFunction::NotEqual:
     return VK_COMPARE_OP_NOT_EQUAL;
-  case igl::CompareFunction::GreaterEqual:
+  case CompareFunction::GreaterEqual:
     return VK_COMPARE_OP_GREATER_OR_EQUAL;
-  case igl::CompareFunction::AlwaysPass:
+  case CompareFunction::AlwaysPass:
     return VK_COMPARE_OP_ALWAYS;
   }
   IGL_DEBUG_ABORT("CompareFunction value not handled: %d", static_cast<int>(func));
@@ -610,9 +612,9 @@ void transitionToGeneral(VkCommandBuffer cmdBuf, ITexture* texture) {
     return;
   }
 
-  const vulkan::Texture& tex = static_cast<Texture&>(*texture);
-  const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
-  const vulkan::VulkanImageView& imgView = tex.getVulkanTexture().imageView_;
+  const Texture& tex = static_cast<Texture&>(*texture);
+  const VulkanImage& img = tex.getVulkanTexture().image;
+  const VulkanImageView& imgView = tex.getVulkanTexture().imageView_;
 
   if (!img.isStorageImage()) {
     IGL_DEBUG_ABORT("Did you forget to specify TextureUsageBits::Storage on your texture?");
@@ -644,7 +646,7 @@ void transitionToColorAttachment(VkCommandBuffer cmdBuf, ITexture* colorTex) {
   }
 
   const auto& vkTex = static_cast<Texture&>(*colorTex);
-  const igl::vulkan::VulkanImage& img = vkTex.getVulkanTexture().image;
+  const VulkanImage& img = vkTex.getVulkanTexture().image;
   if (IGL_DEBUG_VERIFY_NOT(img.isDepthFormat_ || img.isStencilFormat_)) {
     IGL_DEBUG_ABORT("Color attachments cannot have depth/stencil formats");
     IGL_LOG_ERROR("Color attachments cannot have depth/stencil formats");
@@ -680,7 +682,7 @@ void transitionToDepthStencilAttachment(VkCommandBuffer cmdBuf, ITexture* depthS
   }
 
   const auto& vkTex = static_cast<Texture&>(*depthStencilTex);
-  const igl::vulkan::VulkanImage& img = vkTex.getVulkanTexture().image;
+  const VulkanImage& img = vkTex.getVulkanTexture().image;
   if (IGL_DEBUG_VERIFY_NOT(!img.isDepthFormat_ && !img.isStencilFormat_)) {
     IGL_DEBUG_ABORT("Only depth/stencil formats are accepted");
     IGL_LOG_ERROR("Only depth/stencil formats are accepted");
@@ -721,9 +723,9 @@ void transitionToShaderReadOnly(VkCommandBuffer cmdBuf, ITexture* texture) {
     return;
   }
 
-  const vulkan::Texture& tex = static_cast<Texture&>(*texture);
-  const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
-  const igl::vulkan::VulkanImageView& imgView = tex.getVulkanTexture().imageView_;
+  const Texture& tex = static_cast<Texture&>(*texture);
+  const VulkanImage& img = tex.getVulkanTexture().image;
+  const VulkanImageView& imgView = tex.getVulkanTexture().imageView_;
 
   const bool isColor = (imgView.getVkImageAspectFlags() & VK_IMAGE_ASPECT_COLOR_BIT) > 0;
 
@@ -748,14 +750,83 @@ void overrideImageLayout(ITexture* texture, VkImageLayout layout) {
   if (!texture) {
     return;
   }
-  const vulkan::Texture* tex = static_cast<Texture*>(texture);
-  tex->getVulkanTexture().image.imageLayout_ = layout;
+  const Texture* tex = static_cast<Texture*>(texture);
+  const VulkanImage& image = tex->getVulkanTexture().image;
+  if (image.ctx_) {
+    image.ctx_->journalImageLayout(VK_NULL_HANDLE, image);
+  }
+  image.imageLayout_ = layout;
+}
+
+Result validateShaderModuleBindings(const util::SpvModuleInfo& info, const std::string& debugName) {
+  // the reflection uses 0xffffffff for what a variable does not declare
+  const auto str = [](uint32_t value) {
+    return value == util::kNoBindingLocation ? std::string("none") : std::to_string(value);
+  };
+  const auto invalid = [&debugName](const std::string& what) {
+    return Result(Result::Code::ArgumentInvalid,
+                  IGL_FORMAT("Shader module '{}': {}", debugName, what));
+  };
+
+  for (const auto& i : info.images) {
+    if (i.descriptorSet == kBindPoint_StorageImages &&
+        i.bindingLocation >= IGL_STORAGE_IMAGES_MAX) {
+      return invalid(IGL_FORMAT(
+          "storage image with set = {}, binding = {}: the storage images use the bindings below "
+          "IGL_STORAGE_IMAGES_MAX = {}, the bindings from there are for input attachments",
+          i.descriptorSet,
+          str(i.bindingLocation),
+          IGL_STORAGE_IMAGES_MAX));
+    }
+  }
+
+  uint32_t usedIndices = 0;
+  for (const auto& a : info.inputAttachments) {
+    // this runs for every pipeline that is bound, so the message is formatted only when rejecting
+    const auto reject = [&](const std::string& reason) {
+      return invalid(
+          IGL_FORMAT("subpassInput with set = {}, binding = {}, input_attachment_index = {}: {}",
+                     str(a.descriptorSet),
+                     str(a.bindingLocation),
+                     str(a.inputAttachmentIndex),
+                     reason));
+    };
+    if (a.isArray) {
+      return reject("arrays of subpass inputs are not supported");
+    }
+    if (a.isMultisampled) {
+      return reject("multisampled subpass inputs (subpassInputMS) are not supported");
+    }
+    if (a.inputAttachmentIndex == util::kNoInputAttachmentIndex) {
+      return reject("the variable has no input_attachment_index");
+    }
+    if (a.descriptorSet != kBindPoint_StorageImages) {
+      return reject(
+          IGL_FORMAT("the set has to be {}", static_cast<uint32_t>(kBindPoint_StorageImages)));
+    }
+    if (a.inputAttachmentIndex >= IGL_COLOR_ATTACHMENTS_MAX) {
+      return reject(IGL_FORMAT("the index has to be less than IGL_COLOR_ATTACHMENTS_MAX = {}",
+                               IGL_COLOR_ATTACHMENTS_MAX));
+    }
+    if (a.bindingLocation != IGL_STORAGE_IMAGES_MAX + a.inputAttachmentIndex) {
+      return reject(
+          IGL_FORMAT("the binding has to be IGL_STORAGE_IMAGES_MAX + input_attachment_index = {}",
+                     IGL_STORAGE_IMAGES_MAX + a.inputAttachmentIndex));
+    }
+    const uint32_t indexBit = 1u << a.inputAttachmentIndex;
+    if ((usedIndices & indexBit) != 0) {
+      return reject("another subpassInput already uses this input_attachment_index");
+    }
+    usedIndices |= indexBit;
+  }
+
+  return Result();
 }
 
 void ensureShaderModule(IShaderModule* sm) {
   IGL_DEBUG_ASSERT(sm);
 
-  const igl::vulkan::util::SpvModuleInfo& info =
+  const util::SpvModuleInfo& info =
       static_cast<ShaderModule*>(sm)->getVulkanShaderModule().getSpvModuleInfo();
 
   for (const auto& t : info.textures) {
@@ -786,6 +857,12 @@ void ensureShaderModule(IShaderModule* sm) {
           kBindPoint_StorageImages);
       continue;
     }
+  }
+  // Device::createShaderModule() rejects such modules. This is called for every pipeline that is
+  // bound, so the error is logged only once.
+  const Result bindingsResult = validateShaderModuleBindings(info, sm->info().debugName);
+  if (!IGL_DEBUG_VERIFY(bindingsResult.isOk())) {
+    IGL_LOG_ERROR_ONCE("%s\n", bindingsResult.message.c_str());
   }
 }
 

@@ -28,6 +28,7 @@ namespace igl {
  * Compute                    Supports compute
  * CopyBuffer                 Supports ICommandBuffer::copyBuffer()
  * FillBuffer                 Supports ICommandBuffer::fillBuffer()
+ * UpdateBuffer               Supports ICommandBuffer::updateBuffer()
  * DepthCompare               Supports setting depth compare function
  * DepthShaderRead            Supports reading depth texture from a shader
  * DrawFirstIndexFirstVertex  Supports firstIndex/firstVertex parameters in IRenderCommandEncoder::drawIndexed()
@@ -40,6 +41,9 @@ namespace igl {
  * ExplicitBindingExt,        Supports uniforms block explicit binding in shaders via an extension
  * ExternalMemoryObjects,     Supports accessing external memory objects, including by POSIX file descriptor
  * MapBufferRange             Supports mapping buffer data into client address space
+ * MemorylessAttachments      Performance hint: Memoryless attachments use transient tile memory
+ *                            (Vulkan lazily allocated memory, Metal Apple GPUs, WebGPU transient
+ *                            attachments). ResourceStorage::Memoryless is always accepted
  * MeshShaders                Supports task/mesh shaders
  * MinMaxBlend                Supports Min and Max blend operations
  * MultipleRenderTargets      Supports MRT - Multiple Render Targets
@@ -47,6 +51,9 @@ namespace igl {
  * MultiSampleResolve         Supports GPU multisampled texture resolve
  * Multiview                  Supports multiview
  * MultiViewMultisample       Supports multisampled multiview
+ * MultiviewSubpasses         Supports RenderPassDesc::subpasses on FramebufferMode::Stereo
+ *                            framebuffers: every subpass renders both views, and an input
+ *                            attachment reads the layer of the current view
  * PushConstants              Supports push constants(Vulkan)
  * ReadWriteFramebuffer       Supports separate FB reading/writing binding
  * SamplerMinMaxLod           Supports constraining the min and max texture LOD when sampling
@@ -58,6 +65,7 @@ namespace igl {
  * StandardDerivative         Supports Standard Derivative function in shader
  * StandardDerivativeExt      Supports Standard Derivative function in shader via an extension
  * StorageBuffers             Supports SSBO
+ * Subpasses                  Supports RenderPassDesc::subpasses with tile-local input attachment reads
  * Texture2DArray             Supports 2D array textures
  * Texture3D                  Supports 3D textures
  * TextureArrayExt            Supports array textures via an extension
@@ -138,6 +146,10 @@ enum class DeviceFeatures {
   UniformBlocks,
   ValidationLayersEnabled,
   FillBuffer,
+  Subpasses,
+  MemorylessAttachments,
+  MultiviewSubpasses,
+  UpdateBuffer,
 };
 // clang-format on
 

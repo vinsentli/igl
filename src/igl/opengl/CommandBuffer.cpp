@@ -8,8 +8,10 @@
 #include <igl/opengl/CommandBuffer.h>
 
 #include <igl/Macros.h>
+#include <igl/RenderPass.h>
 #include <igl/opengl/Buffer.h>
 #include <igl/opengl/ComputeCommandEncoder.h>
+#include <igl/opengl/Framebuffer.h>
 #include <igl/opengl/IContext.h>
 #include <igl/opengl/RenderCommandEncoder.h>
 
@@ -26,6 +28,45 @@ std::unique_ptr<IRenderCommandEncoder> CommandBuffer::createRenderCommandEncoder
     const Dependencies& dependencies,
     Result* outResult) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+  const bool hasSubpasses = !renderPass.subpasses.empty();
+  if (hasSubpasses) {
+    if (!getContext().deviceFeatures().hasFeature(DeviceFeatures::Subpasses)) {
+      Result::setResult(outResult, Result::Code::Unsupported, "Subpasses are not supported");
+      return nullptr;
+    }
+    if (!framebuffer) {
+      Result::setResult(outResult, Result::Code::ArgumentNull, "The framebuffer is null");
+      return nullptr;
+    }
+    // GL_EXT_shader_framebuffer_fetch does not define reads from the framebuffers of
+    // GL_OVR_multiview
+    if (framebuffer->getMode() != FramebufferMode::Mono) {
+      Result::setResult(
+          outResult, Result::Code::Unsupported, "Subpasses support only mono framebuffers");
+      return nullptr;
+    }
+    // The color attachment of CurrentFramebuffer is a placeholder that validate() cannot query,
+    // and the window system's framebuffer ignores every attachment after the first
+    if (!static_cast<const Framebuffer&>(*framebuffer).hasTextureAttachments()) {
+      Result::setResult(outResult,
+                        Result::Code::Unsupported,
+                        "Subpasses need a framebuffer whose color attachments are textures");
+      return nullptr;
+    }
+    const Result validation = renderPass.validate(*framebuffer);
+    if (!validation.isOk()) {
+      Result::setResult(outResult, validation);
+      return nullptr;
+    }
+  }
+#if IGL_DEBUG_ABORT_ENABLED
+  if (!hasSubpasses && framebuffer) {
+    const Result validation = renderPass.validate(*framebuffer);
+    if (!validation.isOk()) {
+      IGL_LOG_ERROR_ONCE("Invalid RenderPassDesc: %s\n", validation.message.c_str());
+    }
+  }
+#endif
   return RenderCommandEncoder::create(
       shared_from_this(), renderPass, framebuffer, dependencies, outResult);
 }
@@ -77,7 +118,7 @@ void CommandBuffer::copyBuffer(IBuffer& src,
   IGL_PROFILER_FUNCTION();
   IContext& ctx = getContext();
 
-  if (!ctx.deviceFeatures().hasFeature(igl::DeviceFeatures::CopyBuffer)) {
+  if (!ctx.deviceFeatures().hasFeature(DeviceFeatures::CopyBuffer)) {
     IGL_LOG_ERROR_ONCE("CommandBuffer::copyBuffer() not supported in this context!\n");
     return;
   }

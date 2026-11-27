@@ -8,6 +8,7 @@
 #include <igl/vulkan/VulkanStagingDevice.h>
 
 #include <algorithm>
+#include <numeric>
 #include <igl/IGLSafeC.h>
 #include <igl/vulkan/Common.h>
 #include <igl/vulkan/VulkanBuffer.h>
@@ -31,24 +32,26 @@ VulkanStagingDevice::VulkanStagingDevice(VulkanContext& ctx) : ctx_(ctx) {
   // Use value of 256MB (limited by some architectures), and clamp it to the max limits
   maxStagingBufferSize_ = std::min(limits.maxStorageBufferRange, 256u * 1024u * 1024u);
 
-  immediate = std::make_unique<VulkanImmediateCommands>(
-      ctx_.vf_,
-      ctx_.getVkDevice(),
-      ctx_.deviceQueues_.graphicsQueueFamilyIndex,
-      ctx_.config_.exportableFences,
-      ctx_.features_.has_VK_KHR_timeline_semaphore && ctx_.features_.has_VK_KHR_synchronization2,
-      "VulkanStagingDevice::immediate_");
+  immediate =
+      std::make_unique<VulkanImmediateCommands>(ctx_.vf_,
+                                                ctx_.getVkDevice(),
+                                                ctx_.deviceQueues_.graphicsQueueFamilyIndex,
+                                                ctx_.config_.exportableFences,
+                                                ctx_.features_.has_VK_KHR_timeline_semaphore,
+                                                ctx_.features_.has_VK_KHR_synchronization2,
+                                                "VulkanStagingDevice::immediate_",
+                                                ctx_.config_.chainSubmitsWithSemaphores);
   IGL_DEBUG_ASSERT(immediate.get());
 }
 
-void VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer,
+bool VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer,
                                         size_t dstOffset,
                                         size_t size,
                                         const void* data) {
   IGL_PROFILER_FUNCTION();
   if (buffer.isMapped()) {
     buffer.bufferSubData(dstOffset, size, data);
-    return;
+    return true;
   }
 
   // Use vkCmdUpdateBuffer() for small buffers (up to 64KB) when alignment requirements are met.
@@ -64,7 +67,7 @@ void VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer,
                                static_cast<VkDeviceSize>(size),
                                data);
     immediate->submit(wrapper);
-    return;
+    return true;
   }
 
   VkDeviceSize chunkDstOffset = dstOffset;
@@ -77,6 +80,10 @@ void VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer,
   while (size) {
     // finds a free memory block to store the data in the staging buffer
     MemoryRegion memoryChunk = nextFreeBlock(size, false);
+    if (memoryChunk.size == 0) {
+      IGL_LOG_ERROR("VulkanStagingDevice: no staging block is available for %zu bytes\n", size);
+      return false;
+    }
     const VkDeviceSize copySize = std::min(static_cast<VkDeviceSize>(size), memoryChunk.size);
 
 #if IGL_VULKAN_DEBUG_STAGING_DEVICE
@@ -105,6 +112,7 @@ void VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer,
     copyData = static_cast<uint8_t*>(copyData) + copySize;
     chunkDstOffset += copySize;
   }
+  return true;
 }
 
 void VulkanStagingDevice::mergeRegionsAndFreeBuffers() {
@@ -189,10 +197,12 @@ VulkanStagingDevice::MemoryRegion VulkanStagingDevice::nextFreeBlock(VkDeviceSiz
   const VkDeviceSize requestedAlignedSize = getAlignedSize(size);
 
   if (shouldAllocateStagingBuffer(requestedAlignedSize, contiguous)) {
-    allocateStagingBuffer(nextSize(requestedAlignedSize));
+    // A failed allocation publishes nothing; the existing regions may still serve the request.
+    if (!allocateStagingBuffer(nextSize(requestedAlignedSize))) {
+      IGL_LOG_ERROR("VulkanStagingDevice: a staging buffer of %llu bytes could not be allocated\n",
+                    static_cast<unsigned long long>(nextSize(requestedAlignedSize)));
+    }
   }
-
-  IGL_DEBUG_ASSERT(!regions_.empty());
 
 #if IGL_VULKAN_DEBUG_STAGING_DEVICE
   IGL_LOG_INFO("nextFreeBlock() with %u bytes, aligned %u bytes\n", size, requestedAlignedSize);
@@ -204,6 +214,12 @@ VulkanStagingDevice::MemoryRegion VulkanStagingDevice::nextFreeBlock(VkDeviceSiz
   // out, so a returned block is never also left in `regions_` as a free region.
   const auto splitAndReturn = [this](const std::deque<MemoryRegion>::iterator& regionItr,
                                      VkDeviceSize allocatedSize) -> MemoryRegion {
+    if (!regionItr->handle.empty()) {
+      // A block returned with its submission, which has retired since (the scan takes only ready
+      // blocks): it counts as free first, as `mergeRegionsAndFreeBuffers()` counts it. The split
+      // below rewrites or removes the region, handle included.
+      freeStagingBufferSize_ += regionItr->size;
+    }
     const VkDeviceSize newSize = regionItr->size - allocatedSize;
     const VkDeviceSize newOffset = regionItr->offset + allocatedSize;
     const uint32_t stagingBufferIndex = regionItr->stagingBufferIndex;
@@ -253,9 +269,10 @@ VulkanStagingDevice::MemoryRegion VulkanStagingDevice::nextFreeBlock(VkDeviceSiz
   waitAndReset();
 
   // try to allocate a new staging buffer
-  allocateStagingBuffer(nextSize(requestedAlignedSize));
-
-  if (!IGL_DEBUG_VERIFY(!regions_.empty())) {
+  if (!allocateStagingBuffer(nextSize(requestedAlignedSize))) {
+    IGL_LOG_ERROR(
+        "VulkanStagingDevice: no staging block is available (the allocation failed and nothing "
+        "else became usable)\n");
     return {};
   }
 
@@ -267,14 +284,14 @@ VulkanStagingDevice::MemoryRegion VulkanStagingDevice::nextFreeBlock(VkDeviceSiz
   return splitAndReturn(regionItr, std::min(regionItr->size, requestedAlignedSize));
 }
 
-void VulkanStagingDevice::getBufferSubData(const VulkanBuffer& buffer,
+bool VulkanStagingDevice::getBufferSubData(const VulkanBuffer& buffer,
                                            size_t srcOffset,
                                            size_t size,
                                            void* data) {
   IGL_PROFILER_FUNCTION();
   if (buffer.isMapped()) {
     buffer.getBufferSubData(srcOffset, size, data);
-    return;
+    return true;
   }
 
 #if IGL_VULKAN_DEBUG_STAGING_DEVICE
@@ -286,6 +303,10 @@ void VulkanStagingDevice::getBufferSubData(const VulkanBuffer& buffer,
 
   while (size) {
     const MemoryRegion memoryChunk = nextFreeBlock(size, false);
+    if (memoryChunk.size == 0) {
+      IGL_LOG_ERROR("VulkanStagingDevice: no staging block is available for %zu bytes\n", size);
+      return false;
+    }
     const VkDeviceSize copySize = std::min(static_cast<VkDeviceSize>(size), memoryChunk.size);
 
     // do the transfer
@@ -324,9 +345,10 @@ void VulkanStagingDevice::getBufferSubData(const VulkanBuffer& buffer,
     regions_.push_back(memoryChunk);
     freeStagingBufferSize_ += memoryChunk.size;
   }
+  return true;
 }
 
-void VulkanStagingDevice::imageData(const VulkanImage& image,
+bool VulkanStagingDevice::imageData(const VulkanImage& image,
                                     TextureType type,
                                     const TextureRangeDesc& range,
                                     const TextureFormatProperties& properties,
@@ -353,14 +375,22 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
   IGL_LOG_INFO("Image upload requested for data with %u bytes\n", storageSize);
 #endif
 
-  // get next staging buffer free offset
-  MemoryRegion memoryChunk = nextFreeBlock(storageSize, true);
+  // Keep alignment padding in the allocated region for reclamation after submission.
+  const VkDeviceSize alignment = getImageCopyAlignment(properties);
+  MemoryRegion memoryChunk = nextFreeBlock(
+      std::min(static_cast<VkDeviceSize>(storageSize) + alignment - 1, maxStagingBufferSize_),
+      true);
+  if (memoryChunk.size == 0) {
+    IGL_LOG_ERROR("VulkanStagingDevice: no staging block is available for %u bytes\n", storageSize);
+    return false;
+  }
+  const VkDeviceSize stagingOffset = (memoryChunk.offset + alignment - 1) / alignment * alignment;
 
-  IGL_DEBUG_ASSERT(memoryChunk.size >= storageSize);
+  IGL_DEBUG_ASSERT(memoryChunk.size >= stagingOffset - memoryChunk.offset + storageSize);
   auto& stagingBuffer = stagingBuffers_[memoryChunk.stagingBufferIndex];
 
   // 1. Copy the pixel data into the host visible staging buffer
-  stagingBuffer->bufferSubData(memoryChunk.offset, storageSize, data);
+  stagingBuffer->bufferSubData(stagingOffset, storageSize, data);
 
   const auto& wrapper = immediate->acquire();
   const uint32_t initialLayer = getVkLayer(type, range.face, range.layer);
@@ -388,7 +418,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
 
     // Luminance (1 plane)
     copyRegions.emplace_back(VkBufferImageCopy{
-        .bufferOffset = memoryChunk.offset,
+        .bufferOffset = stagingOffset,
         .imageSubresource =
             VkImageSubresourceLayers{
                 .aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT,
@@ -405,7 +435,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
     if (image.imageFormat_ == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
       imageAspect |= VK_IMAGE_ASPECT_PLANE_1_BIT;
       copyRegions.emplace_back(VkBufferImageCopy{
-          .bufferOffset = memoryChunk.offset + planeSize0,
+          .bufferOffset = stagingOffset + planeSize0,
           .imageSubresource =
               VkImageSubresourceLayers{
                   .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT,
@@ -419,7 +449,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
     } else if (image.imageFormat_ == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {
       imageAspect |= VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT;
       copyRegions.emplace_back(VkBufferImageCopy{
-          .bufferOffset = memoryChunk.offset + planeSize0,
+          .bufferOffset = stagingOffset + planeSize0,
           .imageSubresource =
               VkImageSubresourceLayers{
                   .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT,
@@ -431,7 +461,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
           .imageExtent = {.width = w / 2, .height = h / 2, .depth = 1u},
       });
       copyRegions.emplace_back(VkBufferImageCopy{
-          .bufferOffset = memoryChunk.offset + planeSize0 + planeSize1,
+          .bufferOffset = stagingOffset + planeSize0 + planeSize1,
           .imageSubresource =
               VkImageSubresourceLayers{
                   .aspectMask = VK_IMAGE_ASPECT_PLANE_2_BIT,
@@ -445,7 +475,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
 
     } else {
       IGL_DEBUG_ABORT("Unimplemented multiplanar image format");
-      return;
+      return false;
     }
 
     const VkImageSubresourceRange subresourceRange = {
@@ -494,6 +524,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           subresourceRange);
 
+    ctx_.journalImageLayout(wrapper.cmdBuf, image);
     image.imageLayout_ = targetLayout;
 
 #ifndef NDEBUG
@@ -504,7 +535,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
     memoryChunk.handle = immediate->submit(wrapper);
     regions_.push_back(memoryChunk);
 
-    return;
+    return true;
 
     // end of VK_FORMAT_G8_B8R8_2PLANE_420_UNORM code path
   }
@@ -531,7 +562,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
 
     if (image.type_ == VK_IMAGE_TYPE_2D) {
       copyRegions.emplace_back(VkBufferImageCopy{
-          .bufferOffset = memoryChunk.offset + offset,
+          .bufferOffset = stagingOffset + offset,
           .bufferRowLength = texelsPerRow,
           .imageSubresource =
               VkImageSubresourceLayers{
@@ -549,7 +580,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
       });
     } else {
       copyRegions.emplace_back(VkBufferImageCopy{
-          .bufferOffset = memoryChunk.offset + offset,
+          .bufferOffset = stagingOffset + offset,
           .bufferRowLength = texelsPerRow,
           .bufferImageHeight = 0,
           .imageSubresource =
@@ -655,6 +686,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
                         dstStageMask,
                         subresourceRange);
 
+  ctx_.journalImageLayout(wrapper.cmdBuf, image);
   image.imageLayout_ = targetLayout;
 
 #ifndef NDEBUG
@@ -664,6 +696,7 @@ void VulkanStagingDevice::imageData(const VulkanImage& image,
   // Store the allocated block with the SubmitHandle at the end of the deque
   memoryChunk.handle = immediate->submit(wrapper);
   regions_.push_back(memoryChunk);
+  return true;
 }
 
 void VulkanStagingDevice::imageDataHostCopy(const VulkanImage& image,
@@ -837,7 +870,7 @@ void VulkanStagingDevice::imageDataHostCopy(const VulkanImage& image,
   image.imageLayout_ = targetLayout;
 }
 
-void VulkanStagingDevice::getImageData2D(VkImage srcImage,
+bool VulkanStagingDevice::getImageData2D(VkImage srcImage,
                                          const uint32_t level,
                                          const uint32_t layer,
                                          const VkRect2D& imageRegion,
@@ -867,10 +900,18 @@ void VulkanStagingDevice::getImageData2D(VkImage srcImage,
   IGL_LOG_INFO("Image download requested for data with %u bytes\n", storageSize);
 #endif
 
-  // get next staging buffer free offset
-  const MemoryRegion memoryChunk = nextFreeBlock(storageSize, true);
+  // Keep alignment padding in the allocated region for reclamation after the copy.
+  const VkDeviceSize alignment = getImageCopyAlignment(properties);
+  const MemoryRegion memoryChunk = nextFreeBlock(
+      std::min(static_cast<VkDeviceSize>(storageSize) + alignment - 1, maxStagingBufferSize_),
+      true);
+  if (memoryChunk.size == 0) {
+    IGL_LOG_ERROR("VulkanStagingDevice: no staging block is available for %u bytes\n", storageSize);
+    return false;
+  }
+  const VkDeviceSize stagingOffset = (memoryChunk.offset + alignment - 1) / alignment * alignment;
 
-  IGL_DEBUG_ASSERT(memoryChunk.size >= storageSize);
+  IGL_DEBUG_ASSERT(memoryChunk.size >= stagingOffset - memoryChunk.offset + storageSize);
   const auto& wrapper1 = immediate->acquire();
 
   // 1. Transition to VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
@@ -896,7 +937,7 @@ void VulkanStagingDevice::getImageData2D(VkImage srcImage,
 
   // 2.  Copy the pixel data from the image into the staging buffer
   const VkBufferImageCopy copy = {
-      .bufferOffset = memoryChunk.offset,
+      .bufferOffset = stagingOffset,
       .bufferRowLength = mustRepack ? 0
                                     : bytesPerRow / static_cast<uint32_t>(properties.bytesPerBlock),
       .imageSubresource =
@@ -921,16 +962,43 @@ void VulkanStagingDevice::getImageData2D(VkImage srcImage,
   // Wait for command to finish
   immediate->wait(immediate->submit(wrapper1), ctx_.config_.fenceTimeoutNanoseconds);
 
+  // 4 (below). The transition back to the initial image layout.
+  const auto transitionBack = [&]() {
+    const auto& wrapper2 = immediate->acquire();
+    ivkImageMemoryBarrier(&ctx_.vf_,
+                          wrapper2.cmdBuf,
+                          srcImage,
+                          VK_ACCESS_TRANSFER_READ_BIT, // srcAccessMask
+                          0, // dstAccessMask
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          layout,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, // srcStageMask
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, // dstStageMask
+                          VkImageSubresourceRange{
+                              .aspectMask = aspectFlags,
+                              .baseMipLevel = level,
+                              .levelCount = 1,
+                              .baseArrayLayer = layer,
+                              .layerCount = 1,
+                          });
+    // the data should be available as we get out of this function
+    immediate->wait(immediate->submit(wrapper2), ctx_.config_.fenceTimeoutNanoseconds);
+  };
+
   // 3. Copy data from staging buffer into data
   if (!IGL_DEBUG_VERIFY(stagingBuffer->getMappedPtr())) {
-    return;
+    // The copy finished, so the block is free; the image still goes back to its layout.
+    regions_.push_back(memoryChunk);
+    freeStagingBufferSize_ += memoryChunk.size;
+    transitionBack();
+    return false;
   }
 
   if (!stagingBuffer->isCoherentMemory()) {
     stagingBuffer->invalidateMappedMemory(memoryChunk.offset, memoryChunk.size);
   }
 
-  const uint8_t* src = stagingBuffer->getMappedPtr() + memoryChunk.offset;
+  const uint8_t* src = stagingBuffer->getMappedPtr() + stagingOffset;
   uint8_t* dst = static_cast<uint8_t*>(data);
 
   // Vulkan only handles cases where row lengths are multiples of texel block size.
@@ -946,36 +1014,26 @@ void VulkanStagingDevice::getImageData2D(VkImage srcImage,
     }
   }
 
-  // 4. Transition back to the initial image layout
-  const auto& wrapper2 = immediate->acquire();
-
-  ivkImageMemoryBarrier(&ctx_.vf_,
-                        wrapper2.cmdBuf,
-                        srcImage,
-                        VK_ACCESS_TRANSFER_READ_BIT, // srcAccessMask
-                        0, // dstAccessMask
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        layout,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, // srcStageMask
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, // dstStageMask
-                        VkImageSubresourceRange{
-                            .aspectMask = aspectFlags,
-                            .baseMipLevel = level,
-                            .levelCount = 1,
-                            .baseArrayLayer = layer,
-                            .layerCount = 1,
-                        });
-
-  // the data should be available as we get out of this function
-  immediate->wait(immediate->submit(wrapper2), ctx_.config_.fenceTimeoutNanoseconds);
+  transitionBack();
 
   regions_.push_back(memoryChunk);
   freeStagingBufferSize_ += memoryChunk.size;
+  return true;
 }
 
 VkDeviceSize VulkanStagingDevice::getAlignedSize(VkDeviceSize size) const {
   constexpr VkDeviceSize kStagingBufferAlignment = 16; // updated to support BC7 compressed image
   return (size + kStagingBufferAlignment - 1) & ~(kStagingBufferAlignment - 1);
+}
+
+VkDeviceSize VulkanStagingDevice::getImageCopyAlignment(
+    const TextureFormatProperties& properties) const {
+  IGL_PROFILER_FUNCTION();
+  // Multiplanar formats encode plane storage separately and have bytesPerBlock == 0.
+  const VkDeviceSize texelBlockAlignment =
+      properties.isDepthOrStencil() || properties.numPlanes > 1 ? 4 : properties.bytesPerBlock;
+  return std::lcm(std::lcm(getAlignedSize(1), texelBlockAlignment),
+                  ctx_.getVkPhysicalDeviceProperties().limits.optimalBufferCopyOffsetAlignment);
 }
 
 void VulkanStagingDevice::waitAndReset() {
@@ -1023,7 +1081,7 @@ VkDeviceSize VulkanStagingDevice::nextSize(VkDeviceSize requestedSize) const {
                   maxStagingBufferSize_);
 }
 
-void VulkanStagingDevice::allocateStagingBuffer(VkDeviceSize minimumSize) {
+bool VulkanStagingDevice::allocateStagingBuffer(VkDeviceSize minimumSize) {
   IGL_PROFILER_FUNCTION();
 
   IGL_DEBUG_ASSERT(minimumSize <= maxStagingBufferSize_);
@@ -1037,16 +1095,23 @@ void VulkanStagingDevice::allocateStagingBuffer(VkDeviceSize minimumSize) {
   // Increment the id used for naming the staging buffer
   ++stagingBufferCounter_;
 
-  // Create a new staging buffer with the new size
-  stagingBuffers_.emplace_back(std::make_unique<VulkanBuffer>(
+  // Create a new staging buffer with the new size; it is published only if it is valid
+  auto stagingBuffer = std::make_unique<VulkanBuffer>(
       ctx_,
       ctx_.getVkDevice(),
       stagingBufferSize,
       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
       IGL_FORMAT("Buffer: staging buffer #{} with {}B", stagingBufferCounter_, stagingBufferSize)
-          .c_str()));
-  IGL_DEBUG_ASSERT(stagingBuffers_.back().get());
+          .c_str());
+  if (!stagingBuffer->valid()) {
+    IGL_LOG_ERROR(
+        "VulkanStagingDevice: allocating a staging buffer of %llu bytes failed (VkResult %d)\n",
+        static_cast<unsigned long long>(stagingBufferSize),
+        static_cast<int>(stagingBuffer->initResult()));
+    return false;
+  }
+  stagingBuffers_.emplace_back(std::move(stagingBuffer));
 
   // Add region that represents the entire buffer
   regions_.push_front({
@@ -1058,6 +1123,7 @@ void VulkanStagingDevice::allocateStagingBuffer(VkDeviceSize minimumSize) {
   });
 
   freeStagingBufferSize_ += stagingBufferSize;
+  return true;
 }
 
 } // namespace igl::vulkan

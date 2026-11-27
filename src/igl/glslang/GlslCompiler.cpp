@@ -16,15 +16,15 @@ namespace igl::glslang {
 namespace {
 [[nodiscard]] glslang_stage_t getGLSLangShaderStage(ShaderStage stage) noexcept {
   switch (stage) {
-  case igl::ShaderStage::Vertex:
+  case ShaderStage::Vertex:
     return GLSLANG_STAGE_VERTEX;
-  case igl::ShaderStage::Fragment:
+  case ShaderStage::Fragment:
     return GLSLANG_STAGE_FRAGMENT;
-  case igl::ShaderStage::Compute:
+  case ShaderStage::Compute:
     return GLSLANG_STAGE_COMPUTE;
-  case igl::ShaderStage::Task:
+  case ShaderStage::Task:
     return GLSLANG_STAGE_TASK;
-  case igl::ShaderStage::Mesh:
+  case ShaderStage::Mesh:
     return GLSLANG_STAGE_MESH;
   default:
     IGL_DEBUG_ABORT("Not supported shader stage (%d)", static_cast<int>(stage));
@@ -103,16 +103,27 @@ glslang_spv_options_t getSpvOptions(const ShaderCompilerOptions& options) noexce
   return spvOptions;
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape)
 Result compileShader(ShaderStage stage,
                      const char* code,
                      std::vector<uint32_t>& outSPIRV,
                      const glslang_resource_t* glslLangResource,
                      const ShaderCompilerOptions& options) noexcept {
+  return compileShader(stage, code, outSPIRV, glslLangResource, options, GlslTargetVersion{});
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape)
+Result compileShader(ShaderStage stage,
+                     const char* code,
+                     std::vector<uint32_t>& outSPIRV,
+                     const glslang_resource_t* glslLangResource,
+                     const ShaderCompilerOptions& options,
+                     GlslTargetVersion target) noexcept {
   IGL_PROFILER_FUNCTION();
 
   glslang_input_t input{};
   glslangGetDefaultInput(code, getGLSLangShaderStage(stage), glslLangResource, &input);
+  input.client_version = target.clientVersion;
+  input.target_language_version = target.spirvVersion;
 
   glslang_shader_t* shader = glslang_shader_create(&input);
   IGL_SCOPE_EXIT {

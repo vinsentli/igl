@@ -9,6 +9,7 @@
 
 #include <type_traits>
 #include <igl/Common.h>
+#include <igl/Framebuffer.h>
 #include <igl/Texture.h>
 #include <igl/vulkan/CommandBuffer.h>
 #include <igl/vulkan/VulkanImmediateCommands.h>
@@ -20,6 +21,7 @@ struct SpvModuleInfo;
 } // namespace util
 
 class Buffer;
+struct DescriptorPoolsArenas;
 class PipelineState;
 class SamplerState;
 class Texture;
@@ -36,6 +38,7 @@ struct BindingsTextures {
 
 struct BindingsStorageImages {
   VkImageView images[IGL_STORAGE_IMAGES_MAX] = {};
+  VkImageView inputAttachments[IGL_COLOR_ATTACHMENTS_MAX] = {};
 };
 
 static_assert(std::is_trivially_copyable_v<BindingsBuffers>);
@@ -70,18 +73,48 @@ class ResourcesBinder final {
   void bindTexture(uint32_t index, Texture* tex);
   void bindStorageImage(uint32_t index, Texture* tex);
 
+  /// @brief Binds a texture that a fragment shader reads as input attachment `index` (a
+  /// `subpassInput` declared with `input_attachment_index = index`). The descriptor references the
+  /// image view of `mipLevel` and `layer` that the framebuffers of `mode` use, because the render
+  /// pass has to read the attachment of the framebuffer: a 2D array view of the layers from
+  /// `layer` on for FramebufferMode::Stereo, where the shader reads the layer of the view that it
+  /// renders. A null texture unbinds the input attachment.
+  void bindInputAttachment(uint32_t index,
+                           Texture* IGL_NULLABLE texture,
+                           uint32_t mipLevel,
+                           uint32_t layer,
+                           FramebufferMode mode = FramebufferMode::Mono);
+
   /// @brief Convenience function that updates all bindings in the context for all resource types
   /// that have been modified since the last time this function was called
-  void updateBindings(VkPipelineLayout layout, const vulkan::PipelineState& state);
+  void updateBindings(VkPipelineLayout layout, const PipelineState& state);
 
   /// @brief If the pipeline passed in as a parameter is different than the last pipeline bound
-  /// through this class, binds it and cache it as the last pipeline bound. Does nothing otherwise
+  /// through this class, binds it and cache it as the last pipeline bound. Does nothing otherwise.
+  /// The descriptor sets are updated at the next draw or dispatch for a new pipeline, unless
+  /// `invalidateBoundPipeline()` asks to keep them. A null `info` unbinds the last pipeline.
   void bindPipeline(VkPipeline pipeline, const util::SpvModuleInfo* info);
 
+  /// @brief Makes the next `bindPipeline()` bind its pipeline even if it is the one that was bound
+  /// last. If the shaders of the next pipeline are the ones of the pipeline that was bound last,
+  /// like the pipelines that a render pipeline state has for the subpasses of a render pass, the
+  /// descriptor sets that are bound stay valid and are not updated, including the sets of bind
+  /// groups.
+  void invalidateBoundPipeline();
+
+  /// @brief Forgets everything that this binder bound to the command buffer. The next
+  /// `bindPipeline()` binds its pipeline even if it is the one that was bound last, and every
+  /// resource type is dirty, so the next `updateBindings()` writes and binds all the descriptor
+  /// sets. A caller that binds the descriptor set of a resource type itself, like the encoder does
+  /// for bind groups, clears the dirty flag of that type afterwards. The binder then leaves that
+  /// set alone, unless a resource of the type changes or a pipeline with other shaders needs it. A
+  /// multiview render pass needs this at every subpass, because it leaves all the state of the
+  /// command buffer undefined.
+  void invalidateAll();
+
  private:
-  void updateBindingsByDescriptorSet(VkPipelineLayout layout, const vulkan::PipelineState& state);
-  void updateBindingsByDescriptorBuffer(VkPipelineLayout layout,
-                                        const vulkan::PipelineState& state);
+  void updateBindingsByDescriptorSet(VkPipelineLayout layout, const PipelineState& state);
+  void updateBindingsByDescriptorBuffer(VkPipelineLayout layout, const PipelineState& state);
 
  private:
   friend class VulkanContext;
@@ -104,6 +137,10 @@ class ResourcesBinder final {
   VulkanContext& ctx_;
   VkCommandBuffer cmdBuffer_ = VK_NULL_HANDLE;
   VkPipeline lastPipelineBound_ = VK_NULL_HANDLE;
+  // the shaders of the last pipeline bound, and whether the next pipeline keeps the descriptor sets
+  // if it has the same ones: see invalidateBoundPipeline()
+  const util::SpvModuleInfo* lastInfo_ = nullptr;
+  bool keepDescriptorsOnNextBind_ = false;
   uint32_t isDirtyFlags_ =
       DirtyFlagBits_Textures | DirtyFlagBits_Buffers | DirtyFlagBits_StorageImages;
   BindingsTextures bindingsTextures_;
@@ -112,6 +149,8 @@ class ResourcesBinder final {
   VkPipelineBindPoint bindPoint_ = VK_PIPELINE_BIND_POINT_GRAPHICS;
   VulkanImmediateCommands::SubmitHandle nextSubmitHandle_ = {};
   bool hasBindGlobalBuffers_ = false;
+  // the arenas of the descriptor sets: the context's if null, otherwise a reusable command buffer's
+  DescriptorPoolsArenas* IGL_NULLABLE arenas_ = nullptr;
 };
 
 } // namespace igl::vulkan

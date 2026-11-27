@@ -139,7 +139,7 @@ TEST(CommonTest, GetVulkanSampleCountFlagsTest) {
 
 // atVkLayer *******************************************************************************
 TEST(CommonTest, AtVkLayerTest) {
-  const igl::TextureRangeDesc texRangeDesc = TextureRangeDesc::newCube(0, 0, 1, 1, 0, 1);
+  const TextureRangeDesc texRangeDesc = TextureRangeDesc::newCube(0, 0, 1, 1, 0, 1);
   constexpr uint32_t layerOrFaceId = 7;
 
   constexpr TextureType textureTypes[] = {
@@ -185,7 +185,7 @@ TEST(CommonTest, InvertRedAndBlueTest) {
 TEST(CommonTest, IsTextureFormatRGBTest) {
   EXPECT_TRUE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_R8G8B8A8_UNORM));
   EXPECT_TRUE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_R8G8B8A8_SRGB));
-  EXPECT_TRUE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_A2R10G10B10_UNORM_PACK32));
+  EXPECT_TRUE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
   EXPECT_FALSE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_B8G8R8A8_UNORM));
   EXPECT_FALSE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_B8G8R8A8_SRGB));
   EXPECT_FALSE(igl::vulkan::isTextureFormatRGB(VK_FORMAT_R16G16B16A16_SFLOAT));
@@ -194,7 +194,7 @@ TEST(CommonTest, IsTextureFormatRGBTest) {
 TEST(CommonTest, IsTextureFormatBGRTest) {
   EXPECT_TRUE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_B8G8R8A8_UNORM));
   EXPECT_TRUE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_B8G8R8A8_SRGB));
-  EXPECT_TRUE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+  EXPECT_TRUE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_A2R10G10B10_UNORM_PACK32));
   EXPECT_FALSE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_R8G8B8A8_UNORM));
   EXPECT_FALSE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_R8G8B8A8_SRGB));
   EXPECT_FALSE(igl::vulkan::isTextureFormatBGR(VK_FORMAT_R16G16B16A16_SFLOAT));
@@ -481,11 +481,11 @@ class CommonWithDeviceTest : public ::testing::Test {
   // Set up common resources.
   void SetUp() override {
     // Turn off debug break so unit tests can run
-    igl::setDebugBreakEnabled(false);
+    setDebugBreakEnabled(false);
 
-    device_ = igl::tests::util::device::createTestDevice(igl::BackendType::Vulkan);
+    device_ = igl::tests::util::device::createTestDevice(BackendType::Vulkan);
     ASSERT_TRUE(device_ != nullptr);
-    auto& device = static_cast<igl::vulkan::Device&>(*device_);
+    auto& device = static_cast<vulkan::Device&>(*device_);
     context_ = &device.getVulkanContext();
     ASSERT_TRUE(context_ != nullptr);
   }
@@ -516,10 +516,10 @@ TEST_F(CommonWithDeviceTest, TransitionToGeneralTest) {
   EXPECT_TRUE(result.isOk());
 
   igl::vulkan::transitionToGeneral(
-      static_cast<const igl::vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
+      static_cast<const vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
       texture.get());
 
-  const igl::vulkan::Texture& tex = static_cast<igl::vulkan::Texture&>(*texture);
+  const vulkan::Texture& tex = static_cast<vulkan::Texture&>(*texture);
   const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
 
   EXPECT_EQ(img.imageLayout_, VK_IMAGE_LAYOUT_GENERAL);
@@ -543,10 +543,10 @@ TEST_F(CommonWithDeviceTest, TransitionToColorAttachmentTest) {
   EXPECT_TRUE(result.isOk());
 
   igl::vulkan::transitionToColorAttachment(
-      static_cast<const igl::vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
+      static_cast<const vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
       texture.get());
 
-  const igl::vulkan::Texture& tex = static_cast<igl::vulkan::Texture&>(*texture);
+  const vulkan::Texture& tex = static_cast<vulkan::Texture&>(*texture);
   const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
 
   EXPECT_EQ(img.imageLayout_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -570,10 +570,10 @@ TEST_F(CommonWithDeviceTest, TransitionToShaderReadOnlyTest) {
   EXPECT_TRUE(result.isOk());
 
   igl::vulkan::transitionToShaderReadOnly(
-      static_cast<const igl::vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
+      static_cast<const vulkan::CommandBuffer*>(cmdBuffer.get())->getVkCommandBuffer(),
       texture.get());
 
-  const igl::vulkan::Texture& tex = static_cast<igl::vulkan::Texture&>(*texture);
+  const vulkan::Texture& tex = static_cast<vulkan::Texture&>(*texture);
   const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
 
   EXPECT_EQ(img.imageLayout_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -663,7 +663,7 @@ TEST_F(CommonWithDeviceTest, OverrideImageLayoutTest) {
 
   igl::vulkan::overrideImageLayout(texture.get(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
-  const igl::vulkan::Texture& tex = static_cast<igl::vulkan::Texture&>(*texture);
+  const vulkan::Texture& tex = static_cast<vulkan::Texture&>(*texture);
   const vulkan::VulkanImage& img = tex.getVulkanTexture().image;
 
   EXPECT_EQ(img.imageLayout_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);

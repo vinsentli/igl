@@ -30,9 +30,12 @@
 #include <shell/renderSessions/MeshShaderTriangleSession.h>
 #include <shell/renderSessions/MultiDrawIndexedIndirectSession.h>
 #include <shell/renderSessions/ScissorTestSession.h>
+#include <shell/renderSessions/SlangShowcaseSession.h>
+#include <shell/renderSessions/SlangSplatsSession.h>
 #include <shell/renderSessions/SpecConstantsSession.h>
 #include <shell/renderSessions/SrgbMipmapGammaSession.h>
 #include <shell/renderSessions/StencilOutlineSession.h>
+#include <shell/renderSessions/SubpassDeferredSession.h>
 #include <shell/renderSessions/TQMultiRenderPassSession.h>
 #include <shell/renderSessions/TQSession.h>
 #include <shell/renderSessions/Texture3DSession.h>
@@ -78,6 +81,83 @@ TEST_F(RenderSnapshotTests, DrawInstancedSession) {
 TEST_F(RenderSnapshotTests, MRTSession) {
   MRTSession session(platform_);
   render(session, "MRTSession");
+}
+
+TEST_F(RenderSnapshotTests, SlangSplatsSession) {
+  SlangSplatsSession session(platform_);
+  render(session, "SlangSplatsSession", 75);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseSpecialized) {
+  SlangShowcaseSession session(platform_);
+  session.setShadingMode(SlangShowcaseSession::ShadingMode::Specialized);
+  render(session, "SlangShowcaseSpecialized", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseDynamic) {
+  SlangShowcaseSession session(platform_);
+  session.setShadingMode(SlangShowcaseSession::ShadingMode::Dynamic);
+  render(session, "SlangShowcaseDynamic", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseHalf) {
+  SlangShowcaseSession session(platform_);
+  session.setShadingMode(SlangShowcaseSession::ShadingMode::Half);
+  render(session, "SlangShowcaseHalf", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseInverse) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::InverseRendering);
+  render(session, "SlangShowcaseInverse", 60);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseSensitivity) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::InverseRendering);
+  session.setShowSensitivity(true);
+  render(session, "SlangShowcaseSensitivity", 60);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcasePostFilm) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::PostEffects);
+  session.setPostChain(SlangShowcaseSession::PostChain::Film);
+  render(session, "SlangShowcasePostFilm", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcasePostNoir) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::PostEffects);
+  session.setPostChain(SlangShowcaseSession::PostChain::Noir);
+  render(session, "SlangShowcasePostNoir", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseTerrain) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::Terrain);
+  render(session, "SlangShowcaseTerrain", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseTerrainCulling) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::Terrain);
+  session.setTerrainOptions(true, true, false);
+  render(session, "SlangShowcaseTerrainCulling", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseTileMemorySubpasses) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::TileMemory);
+  session.setTileMemoryOptions(true, 32);
+  render(session, "SlangShowcaseTileMemorySubpasses", 2);
+}
+
+TEST_F(RenderSnapshotTests, SlangShowcaseTileMemoryStored) {
+  SlangShowcaseSession session(platform_);
+  session.setChapter(SlangShowcaseSession::Chapter::TileMemory);
+  session.setTileMemoryOptions(false, 32);
+  render(session, "SlangShowcaseTileMemoryStored", 2);
 }
 
 TEST_F(RenderSnapshotTests, TQMultiRenderPassSession) {
@@ -250,6 +330,11 @@ TEST_F(RenderSnapshotTests, SpecConstantsSession) {
 TEST_F(RenderSnapshotTests, SrgbMipmapGammaSession) {
   SrgbMipmapGammaSession session(platform_);
   render(session, "SrgbMipmapGammaSession");
+}
+
+TEST_F(RenderSnapshotTests, SubpassDeferredSession) {
+  SubpassDeferredSession session(platform_);
+  render(session, "SubpassDeferredSession");
 }
 
 TEST_F(RenderSnapshotTests, StencilOutlineSession) {

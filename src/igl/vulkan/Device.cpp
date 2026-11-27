@@ -24,6 +24,7 @@
 #include <igl/vulkan/SamplerState.h>
 #include <igl/vulkan/ShaderModule.h>
 #include <igl/vulkan/Texture.h>
+#include <igl/vulkan/Timer.h>
 #include <igl/vulkan/TimestampQueries.h>
 #include <igl/vulkan/VulkanBuffer.h>
 #include <igl/vulkan/VulkanShaderModule.h>
@@ -75,6 +76,39 @@ VkShaderStageFlagBits shaderStageToVkShaderStage(igl::ShaderStage stage) {
   return VK_SHADER_STAGE_FLAG_BITS_MAX_ENUM;
 }
 
+const char* shaderStageToString(igl::ShaderStage stage) {
+  switch (stage) {
+  case igl::ShaderStage::Vertex:
+    return "vertex";
+  case igl::ShaderStage::Fragment:
+    return "fragment";
+  case igl::ShaderStage::Compute:
+    return "compute";
+  case igl::ShaderStage::Task:
+    return "task";
+  case igl::ShaderStage::Mesh:
+    return "mesh";
+  };
+  return "unknown";
+}
+
+// Checks the bindings of a shader module that the encoders and the descriptor sets rely on. The
+// input attachments are legal only in a fragment shader. A library can have the shader modules of
+// several stages that share one SPIR-V module, in which case `stage` has to be the fragment stage
+// when one of them is a fragment shader.
+igl::Result validateShaderModule(const igl::vulkan::util::SpvModuleInfo& info,
+                                 igl::ShaderStage stage,
+                                 const std::string& debugName) {
+  if (!info.inputAttachments.empty() && stage != igl::ShaderStage::Fragment) {
+    return igl::Result(igl::Result::Code::ArgumentInvalid,
+                       IGL_FORMAT("Shader module '{}': input attachments (subpassInput) can only "
+                                  "be used in a fragment shader, but the stage is {}",
+                                  debugName,
+                                  shaderStageToString(stage)));
+  }
+  return igl::vulkan::validateShaderModuleBindings(info, debugName);
+}
+
 } // namespace
 
 namespace igl::vulkan {
@@ -104,10 +138,12 @@ std::unique_ptr<IBuffer> Device::createBufferInternal( // NOLINT(bugprone-except
   const auto result = buffer->create(desc);
 
   if (!IGL_DEBUG_VERIFY(result.isOk())) {
+    Result::setResult(outResult, result);
     return nullptr;
   }
 
   if (!desc.data) {
+    Result::setOk(outResult);
     return buffer;
   }
 
@@ -182,6 +218,12 @@ std::shared_ptr<ITexture> Device::createTextureInternal( // NOLINT(bugprone-exce
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
 
   IGL_ENSURE_VULKAN_CONTEXT_THREAD(ctx_);
+
+  const Result validation = validateTextureDesc(desc);
+  if (!validation.isOk()) {
+    Result::setResult(outResult, validation);
+    return nullptr;
+  }
 
   const auto sanitized = sanitize(desc);
 
@@ -309,6 +351,20 @@ std::shared_ptr<IRenderPipelineState> Device::createRenderPipelineInternal(
     return nullptr;
   }
 
+  if (ctx_->features().has_VK_EXT_descriptor_buffer) {
+    const auto& fragmentModule =
+        static_cast<const ShaderModule&>(*desc.shaderStages->getFragmentModule());
+    if (!fragmentModule.getVulkanShaderModule().getSpvModuleInfo().inputAttachments.empty()) {
+      Result::setResult(
+          outResult,
+          Result::Code::Unsupported,
+          IGL_FORMAT("Render pipeline '{}': input attachments (subpassInput) are not supported "
+                     "with VK_EXT_descriptor_buffer",
+                     desc.debugName.c_str()));
+      return nullptr;
+    }
+  }
+
   return std::make_shared<RenderPipelineState>(*this, desc);
 }
 
@@ -334,7 +390,16 @@ std::shared_ptr<IShaderModule> Device::createShaderModuleInternal(const ShaderMo
     return nullptr;
   }
 
-  ctx_->shaderCompilationCount_++;
+  result =
+      validateShaderModule(vulkanShaderModule->getSpvModuleInfo(), desc.info.stage, desc.debugName);
+  if (!result.isOk()) {
+    Result::setResult(outResult, std::move(result));
+    return nullptr;
+  }
+
+  if (desc.input.type != ShaderInputType::Binary) {
+    ctx_->shaderCompilationCount_++;
+  }
 
   Result::setResult(outResult, std::move(result));
   auto shaderModule = std::make_shared<ShaderModule>(desc.info, std::move(vulkanShaderModule));
@@ -522,8 +587,21 @@ std::shared_ptr<VulkanShaderModule> Device::createShaderModule(ShaderStage stage
                            &ctx_->getVkPhysicalDeviceProperties(),
                            &ctx_->getvkPhysicalDeviceMeshShaderPropertiesEXT());
 
+  // Clamp the SPIR-V target to what the device's Vulkan API version accepts; generating
+  // the default 1.5 for older devices fails VUID-VkShaderModuleCreateInfo-pCode-08737.
+  // Newer devices keep the default.
+  const uint32_t apiVersion = ctx_->getVkPhysicalDeviceProperties().apiVersion;
+  const glslang::GlslTargetVersion target = glslang::glslTargetForVulkanVersion(
+      VK_VERSION_MAJOR(apiVersion), VK_VERSION_MINOR(apiVersion));
+
   std::vector<uint32_t> spirv;
-  const Result result = glslang::compileShader(stage, source, spirv, &glslangResource, options);
+  const Result result =
+      glslang::compileShader(stage, source, spirv, &glslangResource, options, target);
+
+  if (!result.isOk()) {
+    Result::setResult(outResult, result);
+    return nullptr;
+  }
 
   VkShaderModule vkShaderModule = VK_NULL_HANDLE;
   const VkShaderModuleCreateInfo ci = {
@@ -535,9 +613,6 @@ std::shared_ptr<VulkanShaderModule> Device::createShaderModule(ShaderStage stage
 
   Result::setResult(outResult, result);
 
-  if (!result.isOk()) {
-    return nullptr;
-  }
   IGL_DEBUG_ASSERT(vkShaderModule != VK_NULL_HANDLE);
 
   if (!debugName.empty()) {
@@ -629,8 +704,6 @@ std::unique_ptr<IShaderLibrary> Device::createShaderLibraryInternal(const Shader
 
   IGL_ENSURE_VULKAN_CONTEXT_THREAD(ctx_);
 
-  ctx_->shaderCompilationCount_++;
-
   if (IGL_DEBUG_VERIFY_NOT(desc.moduleInfo.empty())) {
     Result::setResult(outResult, Result::Code::ArgumentInvalid);
     return nullptr;
@@ -661,6 +734,24 @@ std::unique_ptr<IShaderLibrary> Device::createShaderLibraryInternal(const Shader
   if (!result.isOk()) {
     Result::setResult(outResult, std::move(result));
     return nullptr;
+  }
+
+  // the modules share the SPIR-V module, so it is the one of the fragment shader when there is one
+  ShaderStage stage = ShaderStage::Fragment;
+  for (const auto& moduleInfo : desc.moduleInfo) {
+    stage = moduleInfo.stage;
+    if (stage == ShaderStage::Fragment) {
+      break;
+    }
+  }
+  result = validateShaderModule(vulkanShaderModule->getSpvModuleInfo(), stage, desc.debugName);
+  if (!result.isOk()) {
+    Result::setResult(outResult, std::move(result));
+    return nullptr;
+  }
+
+  if (desc.input.type != ShaderInputType::Binary) {
+    ctx_->shaderCompilationCount_++;
   }
 
   std::vector<std::shared_ptr<IShaderModule>> modules;
@@ -758,6 +849,7 @@ bool Device::hasFeatureInternal(DeviceFeatures feature) const {
     return true;
   case DeviceFeatures::CopyBuffer:
   case DeviceFeatures::FillBuffer:
+  case DeviceFeatures::UpdateBuffer:
     return true;
   case DeviceFeatures::ExplicitBinding:
     return true;
@@ -822,10 +914,16 @@ bool Device::hasFeatureInternal(DeviceFeatures feature) const {
   case DeviceFeatures::TextureViews:
     return true;
   case DeviceFeatures::Timers:
-    return false;
+    return ctx_->supportsTimers();
   case DeviceFeatures::TimestampQueries:
     return deviceProperties.limits.timestampPeriod > 0.0f &&
            (deviceProperties.limits.timestampComputeAndGraphics == VK_TRUE);
+  case DeviceFeatures::Subpasses:
+    return ctx_->supportsSubpasses();
+  case DeviceFeatures::MemorylessAttachments:
+    return ctx_->supportsLazilyAllocatedMemory();
+  case DeviceFeatures::MultiviewSubpasses:
+    return ctx_->supportsMultiviewSubpasses();
   }
 
   IGL_DEBUG_ABORT("DeviceFeatures value not handled: %d", static_cast<int>(feature));
@@ -1036,7 +1134,7 @@ std::string Device::getDeviceName() const{
 }
 
 Holder<BindGroupTextureHandle> Device::createBindGroupInternal(
-    const igl::BindGroupTextureDesc& desc,
+    const BindGroupTextureDesc& desc,
     const IRenderPipelineState* IGL_NULLABLE compatiblePipeline,
     Result* IGL_NULLABLE outResult) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
@@ -1047,7 +1145,7 @@ Holder<BindGroupTextureHandle> Device::createBindGroupInternal(
   return {this, ctx_->createBindGroup(desc, compatiblePipeline, outResult)};
 }
 
-Holder<BindGroupBufferHandle> Device::createBindGroupInternal(const igl::BindGroupBufferDesc& desc,
+Holder<BindGroupBufferHandle> Device::createBindGroupInternal(const BindGroupBufferDesc& desc,
                                                               Result* IGL_NULLABLE outResult) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   IGL_DEBUG_ASSERT(ctx_);
@@ -1058,10 +1156,24 @@ Holder<BindGroupBufferHandle> Device::createBindGroupInternal(const igl::BindGro
 }
 
 std::shared_ptr<ITimer> Device::createTimer(Result* IGL_NULLABLE outResult) const noexcept {
-  if (outResult) {
-    *outResult = Result(Result::Code::Unsupported, "Timer is not supported on Vulkan");
+  IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(ctx_);
+
+  if (!hasFeatureInternal(DeviceFeatures::Timers)) {
+    Result::setResult(
+        outResult, Result::Code::Unsupported, "Timers are not supported by this Vulkan device");
+    return nullptr;
   }
-  return nullptr;
+
+  auto timer = std::make_shared<Timer>(*ctx_);
+  if (!timer->isValid()) {
+    Result::setResult(
+        outResult, Result::Code::RuntimeError, "Timer: failed to create Vulkan query pool");
+    return nullptr;
+  }
+
+  Result::setOk(outResult);
+  return timer;
 }
 
 void Device::destroyInternal(BindGroupTextureHandle handle) {
@@ -1093,6 +1205,10 @@ void Device::setCurrentThreadInternal() {
   IGL_DEBUG_ASSERT(ctx_);
 
   ctx_->setCurrentContextThread();
+}
+
+bool Device::isDeviceLostInternal() const noexcept {
+  return ctx_->isDeviceLost();
 }
 
 } // namespace igl::vulkan

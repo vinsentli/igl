@@ -490,7 +490,12 @@ struct TextureViewDesc {
  *  numMipLevels       - Number of mipmaps to generate
  *  type               - The type of texture (2D, 3D, Cube, etc.)
  *  format             - Internal texture format type
- *  storage            - Internal resource storage type
+ *  storage            - Internal resource storage type. ResourceStorage::Memoryless textures must
+ *                       be single-mip 2D or 2D array attachments (optionally also InputAttachment)
+ *                       that are not exportable and use optimal tiling. Their contents exist only
+ *                       during a render pass: load actions must be Clear or DontCare and store
+ *                       actions DontCare or MsaaResolve. Uploading or reading back the contents is
+ *                       invalid. Backends without tile memory fall back to private memory.
  *  tiling             - Image layout for texture storage (Optimal or Linear)
  *  exportability      - Whether the texture can be exported (NoExport or Exportable)
  *  mipmapGeneration   - Specifies when and how mipmaps should be generated (Manual,
@@ -504,11 +509,14 @@ struct TextureDesc {
    *  Sampled - Can be used as read-only texture in vertex/fragment shaders
    *  Storage - Can be used as read/write storage texture in vertex/fragment/compute shaders
    *  Attachment - Can be bound for render target
+   *  InputAttachment - Can be read as an input attachment by a later subpass of the same render
+   *                    pass (requires Attachment)
    */
   enum TextureUsageBits : uint8_t {
     Sampled = 1 << 0,
     Storage = 1 << 1,
     Attachment = 1 << 2,
+    InputAttachment = 1 << 3, // NOLINT(readability-identifier-naming)
   };
 
   using TextureUsage = uint8_t;
@@ -863,6 +871,15 @@ class ITexture : public ITrackedResource<ITexture>, public base::IAttachmentInte
    */
   [[nodiscard]] virtual TextureDesc::TextureUsage getUsage() const = 0;
   /**
+   * @brief Returns the storage requested in TextureDesc::storage, not necessarily the storage the
+   * backend uses. Invalid for textures not created from a TextureDesc.
+   *
+   * @return ResourceStorage
+   */
+  [[nodiscard]] virtual ResourceStorage getStorage() const {
+    return ResourceStorage::Invalid;
+  }
+  /**
    * @brief Returns number of samples
    *
    * @return The count of samples in the underlying texture
@@ -1049,17 +1066,17 @@ class ITexture : public ITrackedResource<ITexture>, public base::IAttachmentInte
                                                          const TextureRangeDesc& subRange,
                                                          size_t bytesPerRow) const noexcept;
 
-  [[nodiscard]] virtual bool needsRepacking(IGL_MAYBE_UNUSED const TextureRangeDesc& range,
-                                            IGL_MAYBE_UNUSED size_t bytesPerRow) const {
+  [[nodiscard]] virtual bool needsRepacking([[maybe_unused]] const TextureRangeDesc& range,
+                                            [[maybe_unused]] size_t bytesPerRow) const {
     return false;
   }
 
   [[nodiscard]] virtual Result uploadInternal(
-      IGL_MAYBE_UNUSED TextureType type,
-      IGL_MAYBE_UNUSED const TextureRangeDesc& range,
-      IGL_MAYBE_UNUSED const void* IGL_NULLABLE data,
-      IGL_MAYBE_UNUSED size_t bytesPerRow = 0,
-      IGL_MAYBE_UNUSED const uint32_t* IGL_NULLABLE mipLevelBytes = nullptr) const {
+      [[maybe_unused]] TextureType type,
+      [[maybe_unused]] const TextureRangeDesc& range,
+      [[maybe_unused]] const void* IGL_NULLABLE data,
+      [[maybe_unused]] size_t bytesPerRow = 0,
+      [[maybe_unused]] const uint32_t* IGL_NULLABLE mipLevelBytes = nullptr) const {
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
     return Result{Result::Code::Unimplemented, "Upload not implemented."};
   }

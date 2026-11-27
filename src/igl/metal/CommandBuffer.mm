@@ -10,15 +10,32 @@
 #import <Foundation/NSRange.h>
 #import <Foundation/NSString.h>
 #import <Metal/Metal.h>
+#include <igl/Framebuffer.h>
 #include <igl/Macros.h>
+#include <igl/RenderPass.h>
 #include <igl/metal/Buffer.h>
 #include <igl/metal/ComputeCommandEncoder.h>
+#include <igl/metal/Device.h>
 #include <igl/metal/RenderCommandEncoder.h>
 #include <igl/metal/Texture.h>
 namespace igl::metal {
 
 CommandBuffer::CommandBuffer(Device& device, id<MTLCommandBuffer> value, CommandBufferDesc desc) :
-  ICommandBuffer(std::move(desc)), device_(device), value_(value) {}
+  ICommandBuffer(std::move(desc)), device_(device), value_(value) {
+#if IGL_LOGGING_ENABLED
+  [value_ addCompletedHandler:^(id<MTLCommandBuffer> commandBuffer) {
+    if (@available(macOS 11.0, iOS 10.0, *)) {
+      NSError* error = commandBuffer.error;
+      if ([error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+          static_cast<MTLCommandBufferError>(error.code) == MTLCommandBufferErrorMemoryless) {
+        IGL_LOG_ERROR(
+            "Command buffer failed with MTLCommandBufferErrorMemoryless: the memoryless "
+            "attachments don't fit in tile memory.\n");
+      }
+    }
+  }];
+#endif
+}
 
 std::unique_ptr<IComputeCommandEncoder> CommandBuffer::createComputeCommandEncoder() {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
@@ -37,6 +54,36 @@ std::unique_ptr<IRenderCommandEncoder> CommandBuffer::createRenderCommandEncoder
     const Dependencies& /*dependencies*/,
     Result* outResult) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+  const bool hasSubpasses = !renderPass.subpasses.empty();
+  if (hasSubpasses) {
+    if (!device_.hasFeature(DeviceFeatures::Subpasses)) {
+      Result::setResult(outResult, Result::Code::Unsupported, "Subpasses are not supported");
+      return nullptr;
+    }
+    if (!framebuffer) {
+      Result::setResult(outResult, Result::Code::ArgumentNull, "The framebuffer is null");
+      return nullptr;
+    }
+    // The Metal backend has no multiview
+    if (framebuffer->getMode() != FramebufferMode::Mono) {
+      Result::setResult(
+          outResult, Result::Code::Unsupported, "Subpasses support only mono framebuffers");
+      return nullptr;
+    }
+    const Result validation = renderPass.validate(*framebuffer);
+    if (!validation.isOk()) {
+      Result::setResult(outResult, validation);
+      return nullptr;
+    }
+  }
+#if IGL_DEBUG_ABORT_ENABLED
+  if (!hasSubpasses && framebuffer) {
+    const Result validation = renderPass.validate(*framebuffer);
+    if (!validation.isOk()) {
+      IGL_LOG_ERROR_ONCE("Invalid RenderPassDesc: %s\n", validation.message.c_str());
+    }
+  }
+#endif
   return RenderCommandEncoder::create(shared_from_this(), renderPass, framebuffer, outResult);
 }
 

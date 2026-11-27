@@ -7,6 +7,7 @@
 
 #include <igl/vulkan/PlatformDevice.h>
 
+#include <igl/vulkan/CommandBuffer.h>
 #include <igl/vulkan/Common.h>
 #include <igl/vulkan/Device.h>
 #include <igl/vulkan/Texture.h>
@@ -95,7 +96,7 @@ std::shared_ptr<ITexture> PlatformDevice::createTextureFromNativeDrawable(
 #if USE_DEFAULT_SWAPCHAIN
   auto vkTex = swapChain->getCurrentVulkanTexture();
 
-  if (!IGL_DEBUG_VERIFY(vkTex)) {
+  if (!vkTex) {
     Result::setResult(outResult, Result::Code::InvalidOperation, "Swapchain has no valid texture");
     return nullptr;
   }
@@ -221,17 +222,22 @@ VkFence PlatformDevice::getVkFenceFromSubmitHandle(SubmitHandle handle) const {
   return device_.getVulkanContext().getVkFenceFromSubmitHandle(handle);
 }
 
-bool PlatformDevice::waitOnSubmitHandle(SubmitHandle handle, uint64_t timeoutNanoseconds) const {
+bool PlatformDevice::waitOnSubmitHandle(SubmitHandle handle,
+                                        uint64_t timeoutNanoseconds,
+                                        Result* IGL_NULLABLE outResult) const {
   if (handle == 0) {
     IGL_LOG_ERROR("Invalid submit handle passed to waitOnSubmitHandle");
+    Result::setResult(outResult, Result::Code::ArgumentInvalid, "Invalid submit handle");
     return false;
   }
 
   const auto& ctx = device_.getVulkanContext();
-  const auto& immediateCommands = ctx.immediate_;
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx);
 
-  return immediateCommands->wait(VulkanImmediateCommands::SubmitHandle(handle),
-                                 timeoutNanoseconds) != VK_TIMEOUT;
+  const VkResult result =
+      ctx.immediate_->wait(VulkanImmediateCommands::SubmitHandle(handle), timeoutNanoseconds);
+  setResultFrom(outResult, result);
+  return result == VK_SUCCESS;
 }
 
 void PlatformDevice::deferredTask(std::packaged_task<void()>&& task, SubmitHandle handle) const {
@@ -244,8 +250,71 @@ void PlatformDevice::deferredTask(std::packaged_task<void()>&& task, SubmitHandl
                                           VulkanImmediateCommands::SubmitHandle(handle));
 }
 
-int PlatformDevice::getFenceFdFromSubmitHandle(SubmitHandle handle) const {
-  return device_.getVulkanContext().getFenceFdFromSubmitHandle(handle);
+int PlatformDevice::getFenceFdFromSubmitHandle(SubmitHandle handle,
+                                               Result* IGL_NULLABLE outResult) const {
+  const auto& ctx = device_.getVulkanContext();
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx);
+
+  return ctx.getFenceFdFromSubmitHandle(handle, outResult);
+}
+
+bool PlatformDevice::supportsReusableCommandBuffers() const {
+  return device_.getVulkanContext().supportsReusableCommandBuffers();
+}
+
+std::shared_ptr<ICommandBuffer> PlatformDevice::createReusableCommandBuffer(
+    const ReusableCommandBufferDesc& desc,
+    Result* IGL_NULLABLE outResult) const {
+  IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+
+  VulkanContext& ctx = device_.getVulkanContext();
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx);
+
+  if (!ctx.supportsReusableCommandBuffers()) {
+    Result::setResult(outResult,
+                      Result::Code::Unsupported,
+                      "Reusable command buffers need descriptor sets that nothing rewrites");
+    return nullptr;
+  }
+
+  VkCommandPool commandPool = VK_NULL_HANDLE;
+  const VkResult result = ivkCreateCommandPool(&ctx.vf_,
+                                               ctx.getVkDevice(),
+                                               VkCommandPoolCreateFlags{0},
+                                               ctx.deviceQueues_.graphicsQueueFamilyIndex,
+                                               &commandPool);
+  if (result != VK_SUCCESS) {
+    setResultFrom(outResult, result);
+    return nullptr;
+  }
+  // the command pool exists once vkCreateCommandPool() succeeds
+  // @fb-only
+  ivkSetDebugObjectName(&ctx.vf_,
+                        ctx.getVkDevice(),
+                        VK_OBJECT_TYPE_COMMAND_POOL,
+                        (uint64_t)commandPool,
+                        IGL_FORMAT("Command Pool: {}", desc.debugName).c_str());
+
+  Result::setOk(outResult);
+  return std::make_shared<CommandBuffer>(ctx, desc, commandPool);
+}
+
+bool PlatformDevice::isRecorded(const ICommandBuffer& commandBuffer) const {
+  const auto& vkCommandBuffer = static_cast<const CommandBuffer&>(commandBuffer);
+  return vkCommandBuffer.belongsTo(device_.getVulkanContext()) && vkCommandBuffer.isRecorded();
+}
+
+void PlatformDevice::executeCommands(ICommandBuffer& commandBuffer,
+                                     ICommandBuffer& reusable,
+                                     Result* IGL_NULLABLE outResult) const {
+  const VulkanContext& ctx = device_.getVulkanContext();
+  auto& vkCommandBuffer = static_cast<CommandBuffer&>(commandBuffer);
+  if (!vkCommandBuffer.belongsTo(ctx) || !static_cast<CommandBuffer&>(reusable).belongsTo(ctx)) {
+    Result::setResult(
+        outResult, Result::Code::ArgumentInvalid, "The command buffer belongs to another device");
+    return;
+  }
+  vkCommandBuffer.executeCommands(reusable, outResult);
 }
 
 } // namespace igl::vulkan

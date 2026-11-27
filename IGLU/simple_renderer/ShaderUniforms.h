@@ -23,6 +23,16 @@ namespace iglu::material {
 /// information to generate the underlying data and provides a simple API to manipulate it.
 class ShaderUniforms final {
  public:
+  /// How uniform buffer contents reach the GPU.
+  enum class UploadMode : uint8_t {
+    /// bind() uploads each buffer (into a Ring buffer on Metal, Vulkan and D3D12).
+    AtBind,
+    /// update() records the changed buffers into a command buffer with
+    /// ICommandBuffer::updateBuffer(), and bind() only binds. Used only when the device has
+    /// DeviceFeatures::UpdateBuffer and sub-allocation is off; otherwise behaves as AtBind.
+    CommandBuffer,
+  };
+
   // Setters: use these to update uniforms, individually or in bulk.
   void setBool(const igl::NameHandle& uniformName, const bool& value, size_t arrayIndex = 0);
   void setBool(const igl::NameHandle& blockTypeName,
@@ -42,153 +52,153 @@ class ShaderUniforms final {
                     size_t arrayIndex = 0);
 
   void setFloat(const igl::NameHandle& uniformName,
-                const iglu::simdtypes::float1& value,
+                const simdtypes::float1& value,
                 size_t arrayIndex = 0);
   void setFloat(const igl::NameHandle& blockTypeName,
                 const igl::NameHandle& blockInstanceName,
                 const igl::NameHandle& memberName,
-                const iglu::simdtypes::float1& value,
+                const simdtypes::float1& value,
                 size_t arrayIndex = 0);
   void setFloatArray(const igl::NameHandle& uniformName,
-                     const iglu::simdtypes::float1* value,
+                     const simdtypes::float1* value,
                      size_t count = 1,
                      size_t arrayIndex = 0);
   void setFloatArray(const igl::NameHandle& blockTypeName,
                      const igl::NameHandle& blockInstanceName,
                      const igl::NameHandle& memberName,
-                     const iglu::simdtypes::float1* value,
+                     const simdtypes::float1* value,
                      size_t count = 1,
                      size_t arrayIndex = 0);
 
   void setFloat2(const igl::NameHandle& uniformName,
-                 const iglu::simdtypes::float2& value,
+                 const simdtypes::float2& value,
                  size_t arrayIndex = 0);
   void setFloat2(const igl::NameHandle& blockTypeName,
                  const igl::NameHandle& blockInstanceName,
                  const igl::NameHandle& memberName,
-                 const iglu::simdtypes::float2& value,
+                 const simdtypes::float2& value,
                  size_t arrayIndex = 0);
   void setFloat2Array(const igl::NameHandle& uniformName,
-                      const iglu::simdtypes::float2* value,
+                      const simdtypes::float2* value,
                       size_t count = 1,
                       size_t arrayIndex = 0);
   void setFloat2Array(const igl::NameHandle& blockTypeName,
                       const igl::NameHandle& blockInstanceName,
                       const igl::NameHandle& memberName,
-                      const iglu::simdtypes::float2* value,
+                      const simdtypes::float2* value,
                       size_t count = 1,
                       size_t arrayIndex = 0);
 
   void setFloat3(const igl::NameHandle& uniformName,
-                 const iglu::simdtypes::float3& value,
+                 const simdtypes::float3& value,
                  size_t arrayIndex = 0);
   void setFloat3Array(const igl::NameHandle& uniformName,
-                      const iglu::simdtypes::float3* value,
+                      const simdtypes::float3* value,
                       size_t count = 1,
                       size_t arrayIndex = 0);
 
   void setFloat4(const igl::NameHandle& uniformName,
-                 const iglu::simdtypes::float4& value,
+                 const simdtypes::float4& value,
                  size_t arrayIndex = 0);
   void setFloat4(const igl::NameHandle& blockTypeName,
                  const igl::NameHandle& blockInstanceName,
                  const igl::NameHandle& memberName,
-                 const iglu::simdtypes::float4& value,
+                 const simdtypes::float4& value,
                  size_t arrayIndex = 0);
   void setFloat4Array(const igl::NameHandle& uniformName,
-                      const iglu::simdtypes::float4* value,
+                      const simdtypes::float4* value,
                       size_t count = 1,
                       size_t arrayIndex = 0);
   void setFloat4Array(const igl::NameHandle& blockTypeName,
                       const igl::NameHandle& blockInstanceName,
                       const igl::NameHandle& memberName,
-                      const iglu::simdtypes::float4* value,
+                      const simdtypes::float4* value,
                       size_t count = 1,
                       size_t arrayIndex = 0);
 
   void setFloat2x2(const igl::NameHandle& uniformName,
-                   const iglu::simdtypes::float2x2& value,
+                   const simdtypes::float2x2& value,
                    size_t arrayIndex = 0);
   void setFloat2x2(const igl::NameHandle& blockTypeName,
                    const igl::NameHandle& blockInstanceName,
                    const igl::NameHandle& memberName,
-                   const iglu::simdtypes::float2x2& value,
+                   const simdtypes::float2x2& value,
                    size_t arrayIndex = 0);
   void setFloat2x2Array(const igl::NameHandle& uniformName,
-                        const iglu::simdtypes::float2x2* value,
+                        const simdtypes::float2x2* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
   void setFloat2x2Array(const igl::NameHandle& blockTypeName,
                         const igl::NameHandle& blockInstanceName,
                         const igl::NameHandle& memberName,
-                        const iglu::simdtypes::float2x2* value,
+                        const simdtypes::float2x2* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
 
   void setFloat3x3(const igl::NameHandle& uniformName,
-                   const iglu::simdtypes::float3x3& value,
+                   const simdtypes::float3x3& value,
                    size_t arrayIndex = 0);
   void setFloat3x3(const igl::NameHandle& blockTypeName,
                    const igl::NameHandle& blockInstanceName,
                    const igl::NameHandle& uniformName,
-                   const iglu::simdtypes::float3x3& value,
+                   const simdtypes::float3x3& value,
                    size_t arrayIndex = 0);
   void setFloat3x3Array(const igl::NameHandle& uniformName,
-                        const iglu::simdtypes::float3x3* value,
+                        const simdtypes::float3x3* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
   void setFloat3x3Array(const igl::NameHandle& blockTypeName,
                         const igl::NameHandle& blockInstanceName,
                         const igl::NameHandle& memberName,
-                        const iglu::simdtypes::float3x3* value,
+                        const simdtypes::float3x3* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
 
   void setFloat4x4(const igl::NameHandle& uniformName,
-                   const iglu::simdtypes::float4x4& value,
+                   const simdtypes::float4x4& value,
                    size_t arrayIndex = 0);
   void setFloat4x4(const igl::NameHandle& blockTypeName,
                    const igl::NameHandle& blockInstanceName,
                    const igl::NameHandle& memberName,
-                   const iglu::simdtypes::float4x4& value,
+                   const simdtypes::float4x4& value,
                    size_t arrayIndex = 0);
   void setFloat4x4Array(const igl::NameHandle& uniformName,
-                        const iglu::simdtypes::float4x4* value,
+                        const simdtypes::float4x4* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
   void setFloat4x4Array(const igl::NameHandle& blockTypeName,
                         const igl::NameHandle& blockInstanceName,
                         const igl::NameHandle& memberName,
-                        const iglu::simdtypes::float4x4* value,
+                        const simdtypes::float4x4* value,
                         size_t count = 1,
                         size_t arrayIndex = 0);
 
   void setInt(const igl::NameHandle& uniformName,
-              const iglu::simdtypes::int1& value,
+              const simdtypes::int1& value,
               size_t arrayIndex = 0);
   void setInt(const igl::NameHandle& blockTypeName,
               const igl::NameHandle& blockInstanceName,
               const igl::NameHandle& memberName,
-              const iglu::simdtypes::int1& value,
+              const simdtypes::int1& value,
               size_t arrayIndex = 0);
   void setIntArray(const igl::NameHandle& uniformName,
-                   const iglu::simdtypes::int1* value,
+                   const simdtypes::int1* value,
                    size_t count = 1,
                    size_t arrayIndex = 0);
   void setIntArray(const igl::NameHandle& blockTypeName,
                    const igl::NameHandle& blockInstanceName,
                    const igl::NameHandle& memberName,
-                   const iglu::simdtypes::int1* value,
+                   const simdtypes::int1* value,
                    size_t count = 1,
                    size_t arrayIndex = 0);
 
   void setInt2(const igl::NameHandle& uniformName,
-               const iglu::simdtypes::int2& value,
+               const simdtypes::int2& value,
                size_t arrayIndex = 0);
   void setInt2(const igl::NameHandle& blockTypeName,
                const igl::NameHandle& blockInstanceName,
                const igl::NameHandle& memberName,
-               const iglu::simdtypes::int2& value,
+               const simdtypes::int2& value,
                size_t arrayIndex = 0);
 
   void setTexture(const std::string& name,
@@ -201,6 +211,11 @@ class ShaderUniforms final {
                   const std::shared_ptr<igl::ISamplerState>& sampler);
 
   void setTexture(const std::string& name, igl::ITexture* value, igl::ISamplerState* sampler);
+
+  /// With UploadMode::CommandBuffer, records the current contents of every uniform buffer into
+  /// 'commandBuffer'. Call it after the last uniform change and before creating the encoder that
+  /// binds them. Does nothing in AtBind mode.
+  void update(igl::ICommandBuffer& commandBuffer);
 
   /// Binds all relevant states in 'encoder' in preparation for drawing.
   void bind(igl::IDevice& device,
@@ -258,7 +273,8 @@ class ShaderUniforms final {
 
   ShaderUniforms(igl::IDevice& device,
                  const igl::IRenderPipelineReflection& reflection,
-                 bool enableSuballocationforVulkan = true);
+                 bool enableSuballocationforVulkan = true,
+                 UploadMode uploadMode = UploadMode::AtBind);
   ~ShaderUniforms();
 
  private:
@@ -266,6 +282,7 @@ class ShaderUniforms final {
     void* ptr = nullptr;
     size_t size = 0;
     std::shared_ptr<igl::IBuffer> iglBuffer;
+    // ptr changed since the last update(); checked by bind() (UploadMode::CommandBuffer only)
     bool dirty = false;
 
     BufferAllocation(void* ptr, size_t size, std::shared_ptr<igl::IBuffer> buffer) :
@@ -291,6 +308,8 @@ class ShaderUniforms final {
   };
 
   igl::IDevice& device_;
+  // UploadMode::CommandBuffer is in effect: update() uploads, bind() only binds
+  bool uploadWithCommandBuffer_ = false;
 
   std::vector<std::shared_ptr<BufferAllocation>> allocations_;
 

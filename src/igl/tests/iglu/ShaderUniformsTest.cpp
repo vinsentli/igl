@@ -9,6 +9,7 @@
 
 #include "../data/ShaderData.h"
 #include "../util/Common.h"
+#include "RecordingDevice.h"
 
 #include <igl/CommandBuffer.h>
 #include <igl/Framebuffer.h>
@@ -55,7 +56,7 @@ class ShaderUniformsTest : public ::testing::Test {
   // Set up common resources. This will create a device and a command queue
   void SetUp() override {
     // Turn off debug break so unit tests can run
-    igl::setDebugBreakEnabled(false);
+    setDebugBreakEnabled(false);
 
     util::createDeviceAndQueue(iglDev_, cmdQueue_);
   }
@@ -143,12 +144,12 @@ TEST_F(ShaderUniformsTest, SettersCoverage) {
 // Test construction with vertex-stage uniform buffer
 TEST_F(ShaderUniformsTest, ConstructWithVertexStageBuffer) {
   BufferArgDesc vertexBuffer{
-      .name = igl::genNameHandle("vertexUniforms"),
+      .name = genNameHandle("vertexUniforms"),
       .bufferDataSize = 64,
       .bufferIndex = 0,
       .shaderStage = ShaderStage::Vertex,
       .isUniformBlock = true,
-      .members = {{.name = igl::genNameHandle("modelMatrix"),
+      .members = {{.name = genNameHandle("modelMatrix"),
                    .type = UniformType::Mat4x4,
                    .offset = 0,
                    .arrayLength = 1}},
@@ -165,18 +166,18 @@ TEST_F(ShaderUniformsTest, ConstructWithVertexStageBuffer) {
   // Verify uniform was registered and is accessible
   const iglu::simdtypes::float4 col = {1.0f, 0.0f, 0.0f, 0.0f};
   const iglu::simdtypes::float4x4 identity(col, col, col, col);
-  shaderUniforms.setFloat4x4(igl::genNameHandle("modelMatrix"), identity);
+  shaderUniforms.setFloat4x4(genNameHandle("modelMatrix"), identity);
 }
 
 // Test construction with fragment-stage uniform buffer
 TEST_F(ShaderUniformsTest, ConstructWithFragmentStageBuffer) {
   BufferArgDesc fragmentBuffer{
-      .name = igl::genNameHandle("fragmentUniforms"),
+      .name = genNameHandle("fragmentUniforms"),
       .bufferDataSize = 16,
       .bufferIndex = 1,
       .shaderStage = ShaderStage::Fragment,
       .isUniformBlock = true,
-      .members = {{.name = igl::genNameHandle("color"),
+      .members = {{.name = genNameHandle("color"),
                    .type = UniformType::Float4,
                    .offset = 0,
                    .arrayLength = 1}},
@@ -192,34 +193,34 @@ TEST_F(ShaderUniformsTest, ConstructWithFragmentStageBuffer) {
 
   // Verify uniform was registered and is accessible
   const iglu::simdtypes::float4 redColor = {1.0f, 0.0f, 0.0f, 1.0f};
-  shaderUniforms.setFloat4(igl::genNameHandle("color"), redColor);
+  shaderUniforms.setFloat4(genNameHandle("color"), redColor);
 }
 
 // Test construction with both vertex and fragment stage buffers
 TEST_F(ShaderUniformsTest, ConstructWithMixedStageBuffers) {
   BufferArgDesc vertexBuffer{
-      .name = igl::genNameHandle("vertexUniforms"),
+      .name = genNameHandle("vertexUniforms"),
       .bufferDataSize = 64,
       .bufferIndex = 0,
       .shaderStage = ShaderStage::Vertex,
       .isUniformBlock = true,
-      .members = {{.name = igl::genNameHandle("mvpMatrix"),
+      .members = {{.name = genNameHandle("mvpMatrix"),
                    .type = UniformType::Mat4x4,
                    .offset = 0,
                    .arrayLength = 1}},
   };
 
   BufferArgDesc fragmentBuffer{
-      .name = igl::genNameHandle("fragmentUniforms"),
+      .name = genNameHandle("fragmentUniforms"),
       .bufferDataSize = 20,
       .bufferIndex = 1,
       .shaderStage = ShaderStage::Fragment,
       .isUniformBlock = true,
-      .members = {{.name = igl::genNameHandle("baseColor"),
+      .members = {{.name = genNameHandle("baseColor"),
                    .type = UniformType::Float4,
                    .offset = 0,
                    .arrayLength = 1},
-                  {.name = igl::genNameHandle("roughness"),
+                  {.name = genNameHandle("roughness"),
                    .type = UniformType::Float,
                    .offset = 16,
                    .arrayLength = 1}},
@@ -236,28 +237,28 @@ TEST_F(ShaderUniformsTest, ConstructWithMixedStageBuffers) {
   // Verify both stages' uniforms are accessible
   const iglu::simdtypes::float4 col = {1.0f, 0.0f, 0.0f, 0.0f};
   const iglu::simdtypes::float4x4 matrix(col, col, col, col);
-  shaderUniforms.setFloat4x4(igl::genNameHandle("mvpMatrix"), matrix);
+  shaderUniforms.setFloat4x4(genNameHandle("mvpMatrix"), matrix);
 
   const iglu::simdtypes::float4 color = {0.5f, 0.5f, 0.5f, 1.0f};
-  shaderUniforms.setFloat4(igl::genNameHandle("baseColor"), color);
+  shaderUniforms.setFloat4(genNameHandle("baseColor"), color);
 
   const iglu::simdtypes::float1 roughness = 0.8f;
-  shaderUniforms.setFloat(igl::genNameHandle("roughness"), roughness);
+  shaderUniforms.setFloat(genNameHandle("roughness"), roughness);
 }
 
 // Test construction with multiple members in a single buffer
 TEST_F(ShaderUniformsTest, ConstructWithMultiMemberBuffer) {
   BufferArgDesc buffer{
-      .name = igl::genNameHandle("perFrameUniforms"),
+      .name = genNameHandle("perFrameUniforms"),
       .bufferDataSize = 128,
       .bufferIndex = 0,
       .shaderStage = ShaderStage::Vertex,
       .isUniformBlock = true,
-      .members = {{.name = igl::genNameHandle("modelMatrix"),
+      .members = {{.name = genNameHandle("modelMatrix"),
                    .type = UniformType::Mat4x4,
                    .offset = 0,
                    .arrayLength = 1},
-                  {.name = igl::genNameHandle("viewMatrix"),
+                  {.name = genNameHandle("viewMatrix"),
                    .type = UniformType::Mat4x4,
                    .offset = 64,
                    .arrayLength = 1}},
@@ -274,8 +275,8 @@ TEST_F(ShaderUniformsTest, ConstructWithMultiMemberBuffer) {
   // Both members should be settable
   const iglu::simdtypes::float4 col = {1.0f, 0.0f, 0.0f, 0.0f};
   const iglu::simdtypes::float4x4 identity(col, col, col, col);
-  shaderUniforms.setFloat4x4(igl::genNameHandle("modelMatrix"), identity);
-  shaderUniforms.setFloat4x4(igl::genNameHandle("viewMatrix"), identity);
+  shaderUniforms.setFloat4x4(genNameHandle("modelMatrix"), identity);
+  shaderUniforms.setFloat4x4(genNameHandle("viewMatrix"), identity);
 }
 
 // Drives a real uniform-buffer upload on Vulkan through bind(). setFloat4() copies the
@@ -284,12 +285,12 @@ TEST_F(ShaderUniformsTest, ConstructWithMultiMemberBuffer) {
 // static_cast<uint8_t*>(allocation->ptr) + suballocation-offset source pointer in
 // bindBuffer(). Suballocation slot 1 is selected so a non-zero offset is exercised.
 TEST_F(ShaderUniformsTest, BindUploadsSuballocatedUniformBuffer) {
-  if (iglDev_->getBackendType() != igl::BackendType::Vulkan) {
+  if (iglDev_->getBackendType() != BackendType::Vulkan) {
     GTEST_SKIP() << "Suballocated uniform-buffer upload path is Vulkan-only";
   }
 
-  const NameHandle blockName = igl::genNameHandle("FragmentUniforms");
-  const NameHandle memberName = igl::genNameHandle("color");
+  const NameHandle blockName = genNameHandle("FragmentUniforms");
+  const NameHandle memberName = genNameHandle("color");
   const BufferArgDesc fragmentBuffer{
       .name = blockName,
       .bufferDataSize = 16,
@@ -309,7 +310,7 @@ TEST_F(ShaderUniformsTest, BindUploadsSuballocatedUniformBuffer) {
 
   // Selecting suballocation slot 1 forces a non-zero suballocation offset in both the
   // memcpy destination and the upload source pointer.
-  const igl::Result subResult = shaderUniforms.setSuballocationIndex(memberName, 1);
+  const Result subResult = shaderUniforms.setSuballocationIndex(memberName, 1);
   ASSERT_TRUE(subResult.isOk()) << subResult.message;
 
   const iglu::simdtypes::float4 color = {0.25f, 0.5f, 0.75f, 1.0f};
@@ -373,7 +374,7 @@ TEST_F(ShaderUniformsTest, BindUploadsSuballocatedUniformBuffer) {
       .vertexInputState = vertexInputState,
       .shaderStages = shaderStages,
       .targetDesc = {.colorAttachments = {{.textureFormat = offscreen->getFormat()}}},
-      .cullMode = igl::CullMode::Disabled,
+      .cullMode = CullMode::Disabled,
       .fragmentUnitSamplerMap = {{textureUnit, IGL_NAMEHANDLE(data::shader::kSimpleSampler)}},
   };
   std::shared_ptr<IRenderPipelineState> pipelineState =
@@ -404,6 +405,153 @@ TEST_F(ShaderUniformsTest, BindUploadsSuballocatedUniformBuffer) {
   for (const uint32_t pixel : pixels) {
     EXPECT_EQ(pixel, kClearHex) << "offscreen target should hold the clear color after bind()";
   }
+}
+
+namespace {
+
+TestRenderPipelineReflection colorBlockReflection() {
+  const BufferArgDesc fragmentBuffer{
+      .name = genNameHandle("FragmentUniforms"),
+      .bufferDataSize = 16,
+      .bufferIndex = 0,
+      .shaderStage = ShaderStage::Fragment,
+      .isUniformBlock = true,
+      .members = {{.name = genNameHandle("color"),
+                   .type = UniformType::Float4,
+                   .offset = 0,
+                   .arrayLength = 1}},
+  };
+  return TestRenderPipelineReflection{
+      std::vector<BufferArgDesc>{fragmentBuffer},
+      std::vector<SamplerArgDesc>{},
+      std::vector<TextureArgDesc>{},
+  };
+}
+} // namespace
+
+// UploadMode::CommandBuffer writes buffers in command buffers, so they need neither CPU access nor
+// a Ring. Without DeviceFeatures::UpdateBuffer the mode falls back to the AtBind buffers.
+TEST_F(ShaderUniformsTest, CommandBufferModeCreatesPrivateBuffersWithoutRing) {
+  const TestRenderPipelineReflection reflection = colorBlockReflection();
+  RecordingDevice device(*iglDev_);
+  device.backendType = BackendType::Vulkan;
+
+  device.reportsUpdateBuffer = true;
+  {
+    const iglu::material::ShaderUniforms shaderUniforms(
+        device, reflection, false, iglu::material::ShaderUniforms::UploadMode::CommandBuffer);
+    EXPECT_EQ(device.createBufferCount, 1u);
+    EXPECT_EQ(device.recordedHint & BufferDesc::BufferAPIHintBits::Ring, 0);
+    EXPECT_EQ(device.recordedStorage, ResourceStorage::Private);
+  }
+
+  device.reportsUpdateBuffer = false;
+  {
+    const iglu::material::ShaderUniforms shaderUniforms(
+        device, reflection, false, iglu::material::ShaderUniforms::UploadMode::CommandBuffer);
+    EXPECT_EQ(device.createBufferCount, 2u);
+    EXPECT_NE(device.recordedHint & BufferDesc::BufferAPIHintBits::Ring, 0);
+    EXPECT_EQ(device.recordedStorage, ResourceStorage::Shared);
+  }
+}
+
+// update() records the uniform values into the command buffer, so commands recorded after it see
+// them.
+TEST_F(ShaderUniformsTest, CommandBufferModeUploadsInUpdate) {
+  if (!iglDev_->hasFeature(DeviceFeatures::UpdateBuffer)) {
+    GTEST_SKIP() << "Device does not report DeviceFeatures::UpdateBuffer";
+  }
+  const TestRenderPipelineReflection reflection = colorBlockReflection();
+  RecordingDevice device(*iglDev_);
+  device.backendType = iglDev_->getBackendType();
+  device.reportsUpdateBuffer = true;
+  iglu::material::ShaderUniforms shaderUniforms(
+      device, reflection, false, iglu::material::ShaderUniforms::UploadMode::CommandBuffer);
+  ASSERT_NE(device.createdBuffer, nullptr);
+  IBuffer& uniformBuffer = *device.createdBuffer;
+
+  const iglu::simdtypes::float4 color = {0.25f, 0.5f, 0.75f, 1.0f};
+  shaderUniforms.setFloat4(genNameHandle("color"), color);
+
+  Result ret;
+  const BufferDesc readbackDesc{
+      .type = BufferDesc::BufferTypeBits::Storage,
+      .length = sizeof(color),
+      .storage = ResourceStorage::Shared,
+  };
+  auto readback = iglDev_->createBuffer(readbackDesc, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+
+  auto cmdBuffer = cmdQueue_->createCommandBuffer({}, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+  shaderUniforms.update(*cmdBuffer);
+  cmdBuffer->copyBuffer(uniformBuffer, *readback, 0, 0, sizeof(color));
+  cmdQueue_->submit(*cmdBuffer);
+  cmdBuffer->waitUntilCompleted();
+
+  const auto* values =
+      static_cast<const float*>(readback->map(BufferRange(sizeof(color), 0), &ret));
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+  ASSERT_NE(values, nullptr);
+  EXPECT_EQ(values[0], 0.25f);
+  EXPECT_EQ(values[1], 0.5f);
+  EXPECT_EQ(values[2], 0.75f);
+  EXPECT_EQ(values[3], 1.0f);
+  readback->unmap();
+}
+
+// update() writes every buffer, not only the ones changed since the previous call, so the GPU copy
+// is restored even when the command buffer of the previous update() never reached the GPU.
+TEST_F(ShaderUniformsTest, CommandBufferModeUpdateRewritesUnchangedBuffers) {
+  if (!iglDev_->hasFeature(DeviceFeatures::UpdateBuffer) ||
+      !iglDev_->hasFeature(DeviceFeatures::FillBuffer)) {
+    GTEST_SKIP() << "Device does not report DeviceFeatures::UpdateBuffer and FillBuffer";
+  }
+  const TestRenderPipelineReflection reflection = colorBlockReflection();
+  RecordingDevice device(*iglDev_);
+  device.backendType = iglDev_->getBackendType();
+  device.reportsUpdateBuffer = true;
+  iglu::material::ShaderUniforms shaderUniforms(
+      device, reflection, false, iglu::material::ShaderUniforms::UploadMode::CommandBuffer);
+  ASSERT_NE(device.createdBuffer, nullptr);
+  IBuffer& uniformBuffer = *device.createdBuffer;
+
+  const iglu::simdtypes::float4 color = {0.25f, 0.5f, 0.75f, 1.0f};
+  shaderUniforms.setFloat4(genNameHandle("color"), color);
+
+  Result ret;
+  auto first = cmdQueue_->createCommandBuffer({}, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+  shaderUniforms.update(*first);
+  // Stands in for a lost write: the GPU copy no longer matches the CPU copy.
+  first->fillBuffer(uniformBuffer, BufferRange(sizeof(color), 0), 0);
+  cmdQueue_->submit(*first);
+  first->waitUntilCompleted();
+
+  const BufferDesc readbackDesc{
+      .type = BufferDesc::BufferTypeBits::Storage,
+      .length = sizeof(color),
+      .storage = ResourceStorage::Shared,
+  };
+  auto readback = iglDev_->createBuffer(readbackDesc, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+
+  auto second = cmdQueue_->createCommandBuffer({}, &ret);
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+  shaderUniforms.update(*second);
+  second->copyBuffer(uniformBuffer, *readback, 0, 0, sizeof(color));
+  cmdQueue_->submit(*second);
+  second->waitUntilCompleted();
+
+  const auto* values =
+      static_cast<const float*>(readback->map(BufferRange(sizeof(color), 0), &ret));
+  ASSERT_TRUE(ret.isOk()) << ret.message;
+  ASSERT_NE(values, nullptr);
+  EXPECT_EQ(values[0], 0.25f);
+  EXPECT_EQ(values[1], 0.5f);
+  EXPECT_EQ(values[2], 0.75f);
+  EXPECT_EQ(values[3], 1.0f);
+  readback->unmap();
 }
 
 } // namespace igl::tests

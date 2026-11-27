@@ -7,9 +7,11 @@
 
 #pragma once
 
+@protocol MTLCommandQueue;
 @protocol MTLDevice;
-#import <Metal/MTLTypes.h>
+#import <Metal/MTLResource.h>
 #include <ldrutils/lutils/Pool.h>
+#include <mutex>
 #include <igl/CommandEncoder.h>
 #include <igl/Device.h>
 #include <igl/Shader.h>
@@ -154,9 +156,13 @@ class Device : public IDevice {
     return NormalizedZRange::ZeroToOne;
   }
 
-  static MTLStorageMode toMTLStorageMode(ResourceStorage storage);
-  static MTLResourceOptions toMTLResourceStorageMode(ResourceStorage storage);
+  /// ResourceStorage::Memoryless maps to memoryless storage if `supportsMemoryless` and to private
+  /// storage otherwise. Only textures can be memoryless.
+  static MTLStorageMode toMTLStorageMode(ResourceStorage storage, bool supportsMemoryless);
+  static MTLResourceOptions toMTLResourceStorageMode(ResourceStorage storage,
+                                                     bool supportsMemoryless);
 
+  /// Safe to call from any thread, alongside createCommandQueue().
   std::shared_ptr<ICommandQueue> getMostRecentCommandQueue() const noexcept;
 
  public:
@@ -185,7 +191,12 @@ class Device : public IDevice {
   DeviceFeatureSet deviceFeatureSet_;
   std::shared_ptr<BufferSynchronizationManager> bufferSyncManager_;
   mutable DeviceStatistics deviceStatistics_;
+  mutable std::mutex mostRecentCommandQueueMutex_;
   std::shared_ptr<ICommandQueue> mostRecentCommandQueue_;
+
+  id<MTLCommandQueue> IGL_NULLABLE getBufferInitQueue() const;
+  mutable std::once_flag bufferInitQueueFlag_;
+  mutable id<MTLCommandQueue> IGL_NULLABLE bufferInitQueue_ = nil;
 };
 
 /// Resolves whether Metal fast math should be enabled for an MSL compile from IGL's

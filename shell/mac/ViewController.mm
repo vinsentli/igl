@@ -121,10 +121,18 @@ using namespace igl;
   return self;
 }
 
+- (void)dealloc {
+  // dealloc may run on the headless thread itself (its lambda retains self), where join() throws.
+  if (_headlessThread.joinable()) {
+    _headlessThread.detach();
+  }
+}
+
 - (void)initModule {
 }
 
 - (void)teardown {
+  [self stopHeadlessRendering];
   if (_session) {
     _session->teardown();
   }
@@ -141,6 +149,10 @@ using namespace igl;
 }
 
 - (void)render {
+  // In headless mode only the render thread renders; AppKit still calls this on the main thread.
+  if (_shellParams.isHeadless && [NSThread isMainThread]) {
+    return;
+  }
   if (_session == nullptr) {
     return;
   }
@@ -273,6 +285,15 @@ using namespace igl;
     metalView.colorPixelFormat =
         metal::Texture::textureFormatToMTLPixelFormat(_config.swapchainColorTextureFormat);
     metalView.colorspace = metal::colorSpaceToCGColorSpace(_config.swapchainColorSpace);
+    if (_config.swapchainColorSpace == igl::ColorSpace::ExtendedSRGBLinear) {
+      CAMetalLayer* metalLayer = (CAMetalLayer*)metalView.layer;
+      metalLayer.wantsExtendedDynamicRangeContent = YES;
+      [[maybe_unused]] const char* colorSpaceName =
+          [(__bridge NSString*)CGColorSpaceGetName(metalLayer.colorspace) UTF8String];
+      IGL_LOG_INFO("Metal layer: wantsExtendedDynamicRangeContent=%s colorspace=%s\n",
+                   metalLayer.wantsExtendedDynamicRangeContent ? "YES" : "NO",
+                   colorSpaceName ? colorSpaceName : "none");
+    }
 
     metalView.framebufferOnly = NO;
     [metalView setViewController:self];
@@ -395,6 +416,10 @@ using namespace igl;
 
     auto context =
         igl::vulkan::HWDevice::createContext(vulkanContextConfig, (__bridge void*)vulkanView);
+    if (!context) {
+      IGLLog(IGLLogError, "Vulkan 1.1 or newer is required.\n");
+      return;
+    }
     auto devices = igl::vulkan::HWDevice::queryDevices(
         *context, igl::HWDeviceQueryDesc(igl::HWDeviceType::DiscreteGpu), nullptr);
     if (devices.empty()) {
@@ -405,8 +430,16 @@ using namespace igl;
       devices = igl::vulkan::HWDevice::queryDevices(
           *context, igl::HWDeviceQueryDesc(igl::HWDeviceType::SoftwareGpu), nullptr);
     }
+    if (devices.empty()) {
+      IGLLog(IGLLogError, "No suitable Vulkan device.\n");
+      return;
+    }
     auto device = igl::vulkan::HWDevice::create(
         std::move(context), devices[0], 0, 0, 0, nullptr, nullptr, "IGL Shell", nullptr);
+    if (!device) {
+      IGLLog(IGLLogError, "Failed to create a Vulkan device.\n");
+      return;
+    }
 
     _shellPlatform = std::make_shared<igl::shell::PlatformMac>(std::move(device));
     [vulkanView prepareVulkan:_shellPlatform.get()];
@@ -486,8 +519,6 @@ using namespace igl;
   }
   }
 
-  _session = _factory->createRenderSession(_shellPlatform);
-  IGL_DEBUG_ASSERT(_session, "createDefaultRenderSession() must return a valid session");
   // Get initial native surface dimensions
   _shellParams.nativeSurfaceDimensions = glm::ivec2(2048, 1536);
   auto args =
@@ -503,6 +534,12 @@ using namespace igl;
     metalView.paused = YES;
   }
 
+  if (_shellParams.isHeadless) {
+    // The headless render thread creates, runs and destroys the session.
+    return;
+  }
+  _session = _factory->createRenderSession(_shellPlatform);
+  IGL_DEBUG_ASSERT(_session, "createDefaultRenderSession() must return a valid session");
   _session->setShellParams(_shellParams);
   _session->initialize();
 }
@@ -531,6 +568,9 @@ static CVReturn metalDisplayLinkCallback(CVDisplayLinkRef /*displayLink*/,
 }
 
 - (void)viewDidAppear {
+  if (!_shellPlatform) {
+    return;
+  }
   if (_shellParams.isHeadless) {
     // Headless mode: pause the MTKView display link and use a dedicated
     // render thread with offscreen textures for unrestricted FPS.
@@ -538,15 +578,34 @@ static CVReturn metalDisplayLinkCallback(CVDisplayLinkRef /*displayLink*/,
       MetalView* v = (MetalView*)self.view;
       v.paused = YES;
     }
-    _headlessRunning = YES;
-    _headlessThread = std::thread([self]() {
-      pthread_setname_np("IGL Headless Render");
-      while (self->_headlessRunning) {
+    [self stopHeadlessRendering];
+    if (_shellPlatform != nullptr) {
+      _headlessRunning = YES;
+      _headlessThread = std::thread([self]() {
+        pthread_setname_np("IGL Headless Render");
+        [self makeDeviceCurrentOnThisThread];
         @autoreleasepool {
-          [self render];
+          self->_session = self->_factory->createRenderSession(self->_shellPlatform);
+          IGL_DEBUG_ASSERT(self->_session,
+                           "createDefaultRenderSession() must return a valid session");
+          if (self->_session == nullptr) {
+            IGLLog(IGLLogError, "Headless render thread could not create a render session\n");
+            return;
+          }
+          self->_session->setShellParams(self->_shellParams);
+          self->_session->initialize();
         }
-      }
-    });
+        while (self->_headlessRunning) {
+          @autoreleasepool {
+            [self render];
+          }
+        }
+        @autoreleasepool {
+          self->_session->teardown();
+          self->_session = nullptr;
+        }
+      });
+    }
   } else if ([self.view isKindOfClass:[MetalView class]]) {
     if (_shellParams.useTimerRendering) {
       // Use a CVDisplayLink to drive Metal rendering, synced to the display refresh
@@ -579,12 +638,27 @@ static CVReturn metalDisplayLinkCallback(CVDisplayLinkRef /*displayLink*/,
   [self.view.window makeFirstResponder:self];
 }
 
+- (void)stopHeadlessRendering {
+  _headlessRunning = NO;
+  if (_headlessThread.joinable()) {
+    _headlessThread.join();
+    [self makeDeviceCurrentOnThisThread];
+  }
+}
+
+/// GL contexts are current per thread, and Vulkan checks the owning thread.
+- (void)makeDeviceCurrentOnThisThread {
+  if (_shellPlatform == nullptr) {
+    return;
+  }
+  if (const auto device = _shellPlatform->getDevicePtr()) {
+    device->setCurrentThread();
+  }
+}
+
 - (void)viewWillDisappear {
-  if (_headlessRunning) {
-    _headlessRunning = NO;
-    if (_headlessThread.joinable()) {
-      _headlessThread.join();
-    }
+  if (_shellParams.isHeadless) {
+    [self stopHeadlessRendering];
     return;
   }
   if ([self.view isKindOfClass:[MetalView class]]) {
@@ -780,7 +854,7 @@ static CVReturn metalDisplayLinkCallback(CVDisplayLinkRef /*displayLink*/,
 }
 
 - (BOOL)acceptsFirstResponder {
-  return YES;
+  return _shellPlatform != nullptr;
 }
 
 - (NSPoint)locationForEvent:(NSEvent*)event {
@@ -816,11 +890,17 @@ static uint32_t getModifiers(NSEvent* event) {
 }
 
 - (void)keyUp:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::KeyEvent(false, event.keyCode, getModifiers(event)));
 }
 
 - (void)keyDown:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::KeyEvent(true, event.keyCode, getModifiers(event)));
   // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull)
@@ -831,66 +911,99 @@ static uint32_t getModifiers(NSEvent* event) {
 }
 
 - (void)mouseDown:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Left, true, curPoint.x, curPoint.y));
 }
 
 - (void)rightMouseDown:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Right, true, curPoint.x, curPoint.y));
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Middle, true, curPoint.x, curPoint.y));
 }
 
 - (void)mouseUp:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Left, false, curPoint.x, curPoint.y));
 }
 
 - (void)rightMouseUp:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Right, false, curPoint.x, curPoint.y));
 }
 
 - (void)otherMouseUp:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseButtonEvent(igl::shell::MouseButton::Middle, false, curPoint.x, curPoint.y));
 }
 
 - (void)mouseMoved:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseMotionEvent(curPoint.x, curPoint.y, event.deltaX, event.deltaY));
 }
 
 - (void)mouseDragged:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseMotionEvent(curPoint.x, curPoint.y, event.deltaX, event.deltaY));
 }
 
 - (void)rightMouseDragged:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseMotionEvent(curPoint.x, curPoint.y, event.deltaX, event.deltaY));
 }
 
 - (void)otherMouseDragged:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   NSPoint curPoint = [self locationForEvent:event];
   _shellPlatform->getInputDispatcher().queueEvent(
       igl::shell::MouseMotionEvent(curPoint.x, curPoint.y, event.deltaX, event.deltaY));
 }
 
 - (void)scrollWheel:(NSEvent*)event {
+  if (!_shellPlatform) {
+    return;
+  }
   _shellPlatform->getInputDispatcher().queueEvent(igl::shell::MouseWheelEvent(
       event.scrollingDeltaX * _kMouseSpeed, event.scrollingDeltaY * _kMouseSpeed));
 }

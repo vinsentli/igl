@@ -22,7 +22,7 @@
 #define EGLNativeWindowType void*
 #endif
 
-#if IGL_PLATFORM_LINUX
+#if IGL_PLATFORM_LINUX || IGL_PLATFORM_EMSCRIPTEN
   #if defined(OS_OHOS)
   #define IGL_EGL_NULL_WINDOW nullptr
   #else

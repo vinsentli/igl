@@ -7,6 +7,8 @@
 
 #include <igl/opengl/TimestampQueries.h>
 
+#include <algorithm>
+#include <utility>
 #include <igl/Macros.h>
 #include <igl/opengl/DeviceFeatureSet.h>
 #include <igl/opengl/GLFunc.h>
@@ -30,9 +32,21 @@
 namespace igl::opengl {
 
 TimestampQueries::TimestampQueries(IContext& context, uint32_t maxSlots) :
-  WithContext(context), maxSlots_(maxSlots) {
+  TimestampQueries(context, maxSlots, QueryFunctions{}) {}
+
+TimestampQueries::TimestampQueries(IContext& context,
+                                   uint32_t maxSlots,
+                                   QueryFunctions queryFunctions) :
+  WithContext(context), queryFunctions_(queryFunctions), maxSlots_(maxSlots) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
+  if (!queryFunctions_.beginQuery || !queryFunctions_.getQueryObjectiv ||
+      !queryFunctions_.getQueryObjectui64v) {
+    valid_ = false;
+    return;
+  }
   queryIds_.resize(maxSlots);
+  begun_.resize(maxSlots);
+  retainedFramebuffers_.resize(maxSlots);
   iglGenQueries(maxSlots, queryIds_.data());
 
   // Validate: broken Mali budget GPU drivers silently fail iglGenQueries,
@@ -65,8 +79,17 @@ uint32_t TimestampQueries::count() const {
   return currentIndex_;
 }
 
+bool TimestampQueries::wasBegun(uint32_t slotIndex) const {
+  return slotIndex < currentIndex_ && begun_[slotIndex];
+}
+
 void TimestampQueries::reset() {
+  IGL_PROFILER_FUNCTION();
   currentIndex_ = 0;
+  std::fill(begun_.begin(), begun_.end(), false);
+  for (auto& framebuffer : retainedFramebuffers_) {
+    framebuffer = {};
+  }
 }
 
 bool TimestampQueries::isValid() const {
@@ -82,11 +105,12 @@ bool TimestampQueries::resultsAvailable() const {
   if (!valid_ || currentIndex_ == 0) {
     return false;
   }
-  if (queryIds_[currentIndex_ - 1] == 0) {
+  if (queryIds_[currentIndex_ - 1] == 0 || !begun_[currentIndex_ - 1]) {
     return false;
   }
   GLint available = 0;
-  iglGetQueryObjectiv(queryIds_[currentIndex_ - 1], GL_QUERY_RESULT_AVAILABLE, &available);
+  queryFunctions_.getQueryObjectiv(
+      queryIds_[currentIndex_ - 1], GL_QUERY_RESULT_AVAILABLE, &available);
   return available != 0;
 }
 
@@ -100,29 +124,51 @@ TimestampQueryResult TimestampQueries::getElapsedNanosResult(uint32_t slotIndex)
   if (!valid_ || slotIndex >= currentIndex_) {
     return {};
   }
-  if (queryIds_[slotIndex] == 0) {
+  if (queryIds_[slotIndex] == 0 || !begun_[slotIndex]) {
     return {};
   }
 
   GLint available = 0;
-  iglGetQueryObjectiv(queryIds_[slotIndex], GL_QUERY_RESULT_AVAILABLE, &available);
+  queryFunctions_.getQueryObjectiv(queryIds_[slotIndex], GL_QUERY_RESULT_AVAILABLE, &available);
   if (!available) {
     return {};
   }
 
   GLuint64 result = 0;
-  iglGetQueryObjectui64v(queryIds_[slotIndex], GL_QUERY_RESULT, &result);
+  queryFunctions_.getQueryObjectui64v(queryIds_[slotIndex], GL_QUERY_RESULT, &result);
   return {.elapsedNanos = result, .valid = true};
 }
 
 bool TimestampQueries::readAndClearDisjoint() {
   IGL_PROFILER_FUNCTION();
-  if (!getContext().deviceFeatures().hasExtension(Extensions::TimerQuery)) {
+  if (!DeviceFeatureSet::usesOpenGLES() ||
+      !getContext().deviceFeatures().hasExtension(Extensions::TimerQuery)) {
     return false;
   }
   GLint disjoint = 0;
   getContext().getIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
   return disjoint != 0;
+}
+
+void TimestampQueries::beginElapsedQuery(uint32_t slotIndex,
+                                         const std::shared_ptr<IFramebuffer>& framebuffer) {
+  IGL_PROFILER_FUNCTION();
+  if (!valid_ || slotIndex >= maxSlots_ || queryIds_[slotIndex] == 0) {
+    return;
+  }
+  IGL_DEBUG_ASSERT(framebuffer);
+  RetainedFramebuffer retained = {.framebuffer = framebuffer};
+  for (const size_t index : framebuffer->getColorAttachmentIndices()) {
+    retained.attachments.colorAttachments[index] = {
+        .texture = framebuffer->getColorAttachment(index),
+        .resolveTexture = framebuffer->getResolveColorAttachment(index)};
+  }
+  retained.attachments.depthAttachment = {.texture = framebuffer->getDepthAttachment(),
+                                          .resolveTexture =
+                                              framebuffer->getResolveDepthAttachment()};
+  retained.attachments.stencilAttachment.texture = framebuffer->getStencilAttachment();
+  beginElapsedQuery(slotIndex);
+  retainedFramebuffers_[slotIndex] = std::move(retained);
 }
 
 void TimestampQueries::beginElapsedQuery(uint32_t slotIndex) {
@@ -133,7 +179,8 @@ void TimestampQueries::beginElapsedQuery(uint32_t slotIndex) {
   if (queryIds_[slotIndex] == 0) {
     return; // guard against zero query ID - invalid per GL spec
   }
-  iglBeginQuery(GL_TIME_ELAPSED, queryIds_[slotIndex]);
+  queryFunctions_.beginQuery(GL_TIME_ELAPSED, queryIds_[slotIndex]);
+  begun_[slotIndex] = true;
   if (slotIndex >= currentIndex_) {
     currentIndex_ = slotIndex + 1;
   }

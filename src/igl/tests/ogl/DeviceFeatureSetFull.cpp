@@ -9,6 +9,10 @@
 
 #include "../util/Common.h"
 
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <igl/opengl/Device.h>
 #include <igl/opengl/DeviceFeatureSet.h>
 #include <igl/opengl/IContext.h>
@@ -25,7 +29,7 @@ class DeviceFeatureSetFullOGLTest : public ::testing::Test {
   DeviceFeatureSetFullOGLTest() = default;
 
   void SetUp() override {
-    igl::setDebugBreakEnabled(false);
+    setDebugBreakEnabled(false);
     util::createDeviceAndQueue(iglDev_, cmdQueue_);
     ASSERT_NE(iglDev_, nullptr);
     ASSERT_NE(cmdQueue_, nullptr);
@@ -139,6 +143,118 @@ TEST_F(DeviceFeatureSetFullOGLTest, HasInternalFeature) {
   (void)polyFill;
 
   SUCCEED();
+}
+
+//
+// ContainsExtensionToken
+//
+// GL_EXT_shader_framebuffer_fetch is a prefix of GL_EXT_shader_framebuffer_fetch_non_coherent, so
+// extensions have to be matched as whole tokens.
+//
+TEST(ExtensionTokenOGLTest, ContainsExtensionToken) {
+  const std::string_view fetch = "GL_EXT_shader_framebuffer_fetch";
+
+  EXPECT_FALSE(
+      opengl::containsExtensionToken("GL_EXT_shader_framebuffer_fetch_non_coherent", fetch));
+  EXPECT_FALSE(opengl::containsExtensionToken("XGL_EXT_shader_framebuffer_fetch", fetch));
+  EXPECT_FALSE(opengl::containsExtensionToken("", fetch));
+  EXPECT_FALSE(opengl::containsExtensionToken("GL_OES_depth24", ""));
+
+  EXPECT_TRUE(opengl::containsExtensionToken("GL_EXT_shader_framebuffer_fetch", fetch));
+  EXPECT_TRUE(opengl::containsExtensionToken(
+      "GL_EXT_shader_framebuffer_fetch_non_coherent GL_EXT_shader_framebuffer_fetch", fetch));
+  EXPECT_TRUE(opengl::containsExtensionToken(
+      "GL_OES_depth24 GL_EXT_shader_framebuffer_fetch GL_OES_depth32 ", fetch));
+}
+
+//
+// HasBrokenFramebufferFetch
+//
+// Adreno 5xx series has broken framebuffer fetch despite advertising the extension. Ensure the
+// detection function correctly identifies broken GPUs and rejects others.
+//
+TEST(ExtensionTokenOGLTest, HasBrokenFramebufferFetch) {
+  // Adreno 5xx series: true
+  EXPECT_TRUE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 505", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 530", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 540", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenFramebufferFetch("Adreno 530", "Qualcomm"));
+
+  // Adreno outside 5xx range or non-Qualcomm vendor: false
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 418", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 630", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 740", "Qualcomm"));
+
+  // Non-Adreno GPUs: false
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("Mali-G78", "ARM"));
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("llvmpipe (LLVM 22.1.3, 256 bits)", "Mesa"));
+
+  // Null renderer or vendor: false
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch(nullptr, "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenFramebufferFetch("Adreno (TM) 530", nullptr));
+}
+
+//
+// HasBrokenMultisampledRenderToTexture
+//
+// Adreno 4xx, 5xx, 615 and 620 drivers advertise the extension but render incorrectly with it.
+// Ensure the detection function correctly identifies broken GPUs and rejects others.
+//
+TEST(ExtensionTokenOGLTest, HasBrokenMultisampledRenderToTexture) {
+  // Adreno 4xx and 5xx: true
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 400", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 530", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 599", "Qualcomm"));
+
+  // Adreno 615 and 620: true
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 615", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 620", "Qualcomm"));
+  EXPECT_TRUE(opengl::hasBrokenMultisampledRenderToTexture("Adreno 620", "Qualcomm"));
+  EXPECT_TRUE(
+      opengl::hasBrokenMultisampledRenderToTexture("Adreno 615", "Qualcomm Technologies, Inc."));
+
+  // Boundary cases: 399 (before 4xx), 600 and 610 (between 5xx and 615), 618 (between 615 and
+  // 620), 630 (after 620): false
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 399", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 600", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 610", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 618", "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 630", "Qualcomm"));
+
+  // Only Qualcomm drivers match, so an Adreno renderer string from another vendor (e.g. ANGLE) does
+  // not
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 620", "ARM"));
+
+  // Non-Adreno GPUs: false
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Mali-G78", "ARM"));
+  EXPECT_FALSE(
+      opengl::hasBrokenMultisampledRenderToTexture("llvmpipe (LLVM 22.1.3, 256 bits)", "Mesa"));
+
+  // Null renderer or vendor: false
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture(nullptr, "Qualcomm"));
+  EXPECT_FALSE(opengl::hasBrokenMultisampledRenderToTexture("Adreno (TM) 620", nullptr));
+}
+
+//
+// ShaderFramebufferFetchNeedsCoherentExtension
+//
+// Extensions::ShaderFramebufferFetch looks for the extension in the GL_EXTENSIONS string that
+// OpenGL (ES) below 3.0 reports and in the set of names that it reports from 3.0.
+//
+TEST_F(DeviceFeatureSetFullOGLTest, ShaderFramebufferFetchNeedsCoherentExtension) {
+  const auto hasFetch = [this](std::string extensions,
+                               std::unordered_set<std::string> extensionSet) {
+    opengl::DeviceFeatureSet features(*context_);
+    features.initializeExtensions(std::move(extensions), std::move(extensionSet));
+    return features.hasExtension(opengl::Extensions::ShaderFramebufferFetch);
+  };
+  const std::string nonCoherent = "GL_EXT_shader_framebuffer_fetch_non_coherent";
+  const std::string coherent = "GL_EXT_shader_framebuffer_fetch";
+
+  EXPECT_FALSE(hasFetch(nonCoherent, {}));
+  EXPECT_TRUE(hasFetch(nonCoherent + " " + coherent, {}));
+  EXPECT_FALSE(hasFetch("", {nonCoherent}));
+  EXPECT_TRUE(hasFetch("", {nonCoherent, coherent}));
 }
 
 //

@@ -156,6 +156,11 @@ DeviceFeatureSet::DeviceFeatureSet(id<MTLDevice> device) {
   if (@available(macOS 13.0, iOS 16.0, *)) {
     supportsBindlessTextures_ = [device argumentBuffersSupport] >= MTLArgumentBuffersTier2;
   }
+#if !TARGET_OS_SIMULATOR
+  if (@available(macOS 11.0, iOS 13.0, tvOS 13.0, *)) {
+    supportsMemorylessAndProgrammableBlending_ = [device supportsFamily:MTLGPUFamilyApple1];
+  }
+#endif
 }
 
 /**
@@ -211,6 +216,7 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   case DeviceFeatures::DrawInstanced:
     return gpuFamily_ >= 3;
   case DeviceFeatures::CopyBuffer:
+  case DeviceFeatures::UpdateBuffer:
     return false; // not implemented (yet)
   case DeviceFeatures::Indices8Bit:
     return false;
@@ -291,6 +297,11 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
     return true;
   case DeviceFeatures::DynamicVertexBufferStride:
     return supportsDynamicVertexBufferStride_;
+  case DeviceFeatures::Subpasses:
+  case DeviceFeatures::MemorylessAttachments:
+    return supportsMemorylessAndProgrammableBlending_;
+  case DeviceFeatures::MultiviewSubpasses:
+    return false;
   default:
     IGL_DEBUG_ABORT("unhandled DeviceFeatures value");
     break;

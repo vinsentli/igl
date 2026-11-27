@@ -34,6 +34,10 @@ class VulkanSwapchain final {
   VulkanSwapchain& operator=(VulkanSwapchain&&) = delete;
 
   Result acquireNextImage();
+  /// False when an image view of a swapchain image could not be created: the swapchain is unusable.
+  [[nodiscard]] bool valid() const noexcept {
+    return valid_;
+  }
   Result present(VkSemaphore waitSemaphore);
   [[nodiscard]] VkImage getCurrentVkImage() const {
     if (IGL_DEBUG_VERIFY(currentImageIndex_ < numSwapchainImages_)) {
@@ -58,8 +62,10 @@ class VulkanSwapchain final {
 
   std::shared_ptr<VulkanTexture> getCurrentVulkanTexture() {
     if (getNextImage_) {
-      auto result = acquireNextImage();
-      if (!result.isOk()) return nullptr;
+      //TODO:vinsentli
+      if (const Result result = acquireNextImage(); !result.isOk()) {
+        return nullptr;
+      }
       getNextImage_ = false;
     }
 
@@ -79,7 +85,7 @@ class VulkanSwapchain final {
     return height_;
   }
   [[nodiscard]] VkExtent2D getExtent() const {
-    return VkExtent2D{width_, height_};
+    return VkExtent2D{.width = width_, .height = height_};
   }
 
   [[nodiscard]] VkFormat getFormatColor() const {
@@ -101,6 +107,10 @@ class VulkanSwapchain final {
   }
 
  private:
+  friend class CommandQueue;
+  friend class VulkanContext;
+  [[nodiscard]] VulkanFence createAcquireFence(uint32_t index) const;
+  [[nodiscard]] VkSemaphore getPresentSemaphore() const noexcept;
   void lazyAllocateDepthBuffer() const;
 
  public:
@@ -125,7 +135,9 @@ class VulkanSwapchain final {
   uint32_t currentSemaphoreIndex_ = 0;
   uint64_t frameNumber_ = 0; // increasing continuously without bound
   bool getNextImage_ = true;
+  bool valid_ = true;
   VkSwapchainKHR swapchain_{};
+  std::vector<VulkanSemaphore> presentSemaphores_;
   std::unique_ptr<std::shared_ptr<VulkanTexture>[]> swapchainTextures_;
   mutable std::shared_ptr<VulkanTexture> depthTexture_;
   VkSurfaceFormatKHR surfaceFormat_{};

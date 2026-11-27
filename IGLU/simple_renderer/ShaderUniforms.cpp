@@ -55,7 +55,8 @@ namespace iglu::material {
 
 ShaderUniforms::ShaderUniforms(igl::IDevice& device,
                                const igl::IRenderPipelineReflection& reflection,
-                               bool enableSuballocationforVulkan) :
+                               bool enableSuballocationforVulkan,
+                               UploadMode uploadMode) :
   device_(device) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   bool hasBindBytesFeature = device.hasFeature(igl::DeviceFeatures::BindBytes);
@@ -70,6 +71,12 @@ ShaderUniforms::ShaderUniforms(igl::IDevice& device,
 
   const bool isSuballocated = enableSuballocationforVulkan &&
                               device_.getBackendType() == igl::BackendType::Vulkan;
+  // Sub-allocations are written between draws of one encoder, where a command buffer write is not
+  // allowed.
+  IGL_DEBUG_ASSERT(uploadMode == UploadMode::AtBind || !isSuballocated,
+                   "UploadMode::CommandBuffer does not support sub-allocation");
+  uploadWithCommandBuffer_ = uploadMode == UploadMode::CommandBuffer && !isSuballocated &&
+                             device.hasFeature(igl::DeviceFeatures::UpdateBuffer);
   for (const igl::BufferArgDesc& iglDesc : reflection.allUniformBuffers()) {
     const size_t length = iglDesc.bufferDataSize;
     IGL_DEBUG_ASSERT(length > 0, "unexpected buffer with size 0");
@@ -106,16 +113,19 @@ ShaderUniforms::ShaderUniforms(igl::IDevice& device,
       // pass a Result* and check it; passing nullptr silently swallows errors.
       igl::Result result;
       const auto backendType = device_.getBackendType();
+      // Writes recorded in command buffers are ordered with the GPU reads, so those buffers need
+      // neither a Ring nor CPU access.
+      const bool useRing = !uploadWithCommandBuffer_ && (backendType == igl::BackendType::Metal ||
+                                                         backendType == igl::BackendType::Vulkan ||
+                                                         backendType == igl::BackendType::D3D12);
       const igl::BufferDesc desc{
           .type = igl::BufferDesc::BufferTypeBits::Uniform,
           .length = bufferAllocationLength,
-          .storage = igl::ResourceStorage::Shared,
+          .storage = uploadWithCommandBuffer_ ? igl::ResourceStorage::Private
+                                              : igl::ResourceStorage::Shared,
           .hint = static_cast<igl::BufferDesc::BufferAPIHint>(
               igl::BufferDesc::BufferAPIHintBits::UniformBlock |
-              ((backendType == igl::BackendType::Metal || backendType == igl::BackendType::Vulkan ||
-                backendType == igl::BackendType::D3D12)
-                   ? igl::BufferDesc::BufferAPIHintBits::Ring
-                   : 0)),
+              (useRing ? igl::BufferDesc::BufferAPIHintBits::Ring : 0)),
       };
       buffer = device.createBuffer(desc, &result);
       IGL_DEBUG_ASSERT(result.isOk(), "createBuffer(uniform) failed: %s", result.message.c_str());
@@ -129,6 +139,8 @@ ShaderUniforms::ShaderUniforms(igl::IDevice& device,
       continue;
     }
     auto allocation = std::make_shared<BufferAllocation>(data, bufferAllocationLength, buffer);
+    // The buffer has not been written yet; bind() checks that update() ran first.
+    allocation->dirty = true;
     allocations_.push_back(allocation);
 
     std::shared_ptr<BufferDesc> bufferDesc = std::make_shared<BufferDesc>();
@@ -279,7 +291,9 @@ void ShaderUniforms::setUniformBytes(const UniformDesc& uniformDesc,
   );
   if (err != 0) {
     IGL_LOG_ERROR_ONCE("[IGL][Error] Failed to update uniform buffer\n");
+    return;
   }
+  strongBuffer->allocation->dirty = true;
 }
 
 void ShaderUniforms::setUniformBytes(const igl::NameHandle& blockTypeName,
@@ -365,102 +379,102 @@ void ShaderUniforms::setBoolArray(const igl::NameHandle& blockTypeName,
 }
 
 void ShaderUniforms::setFloat(const igl::NameHandle& uniformName,
-                              const iglu::simdtypes::float1& value,
+                              const simdtypes::float1& value,
                               size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float1), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::float1), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat(const igl::NameHandle& blockTypeName,
                               const igl::NameHandle& blockInstanceName,
                               const igl::NameHandle& memberName,
-                              const iglu::simdtypes::float1& value,
+                              const simdtypes::float1& value,
                               size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   &value,
-                  sizeof(iglu::simdtypes::float1),
+                  sizeof(simdtypes::float1),
                   1,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloatArray(const igl::NameHandle& uniformName,
-                                   const iglu::simdtypes::float1* value,
+                                   const simdtypes::float1* value,
                                    size_t count,
                                    size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float1), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::float1), count, arrayIndex);
 }
 
 void ShaderUniforms::setFloatArray(const igl::NameHandle& blockTypeName,
                                    const igl::NameHandle& blockInstanceName,
                                    const igl::NameHandle& memberName,
-                                   const iglu::simdtypes::float1* value,
+                                   const simdtypes::float1* value,
                                    size_t count,
                                    size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::float1),
+                  sizeof(simdtypes::float1),
                   count,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat2(const igl::NameHandle& uniformName,
-                               const iglu::simdtypes::float2& value,
+                               const simdtypes::float2& value,
                                size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float2), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::float2), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat2(const igl::NameHandle& blockTypeName,
                                const igl::NameHandle& blockInstanceName,
                                const igl::NameHandle& memberName,
-                               const iglu::simdtypes::float2& value,
+                               const simdtypes::float2& value,
                                size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   &value,
-                  sizeof(iglu::simdtypes::float2),
+                  sizeof(simdtypes::float2),
                   1,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat2Array(const igl::NameHandle& uniformName,
-                                    const iglu::simdtypes::float2* value,
+                                    const simdtypes::float2* value,
                                     size_t count,
                                     size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float2), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::float2), count, arrayIndex);
 }
 
 void ShaderUniforms::setFloat2Array(const igl::NameHandle& blockTypeName,
                                     const igl::NameHandle& blockInstanceName,
                                     const igl::NameHandle& memberName,
-                                    const iglu::simdtypes::float2* value,
+                                    const simdtypes::float2* value,
                                     size_t count,
                                     size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::float2),
+                  sizeof(simdtypes::float2),
                   count,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat3(const igl::NameHandle& uniformName,
-                               const iglu::simdtypes::float3& value,
+                               const simdtypes::float3& value,
                                size_t arrayIndex) {
   setUniformBytes(uniformName, &value, sizeof(float[3]), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat3Array(const igl::NameHandle& uniformName,
-                                    const iglu::simdtypes::float3* value,
+                                    const simdtypes::float3* value,
                                     size_t count,
                                     size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
   if (device_.getBackendType() == igl::BackendType::Metal) {
-    setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float3), count, arrayIndex);
+    setUniformBytes(uniformName, value, sizeof(simdtypes::float3), count, arrayIndex);
   } else {
     // simdtypes::float3 is padded to have an extra float.
     // This code path should not be used for Vulkan. (it should only be used for OpenGL when uniform
@@ -481,97 +495,97 @@ void ShaderUniforms::setFloat3Array(const igl::NameHandle& uniformName,
 }
 
 void ShaderUniforms::setFloat4(const igl::NameHandle& uniformName,
-                               const iglu::simdtypes::float4& value,
+                               const simdtypes::float4& value,
                                size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float4), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::float4), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat4(const igl::NameHandle& blockTypeName,
                                const igl::NameHandle& blockInstanceName,
                                const igl::NameHandle& memberName,
-                               const iglu::simdtypes::float4& value,
+                               const simdtypes::float4& value,
                                size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   &value,
-                  sizeof(iglu::simdtypes::float4),
+                  sizeof(simdtypes::float4),
                   1,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat4Array(const igl::NameHandle& uniformName,
-                                    const iglu::simdtypes::float4* value,
+                                    const simdtypes::float4* value,
                                     size_t count,
                                     size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float4), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::float4), count, arrayIndex);
 }
 
 void ShaderUniforms::setFloat4Array(const igl::NameHandle& blockTypeName,
                                     const igl::NameHandle& blockInstanceName,
                                     const igl::NameHandle& memberName,
-                                    const iglu::simdtypes::float4* value,
+                                    const simdtypes::float4* value,
                                     size_t count,
                                     size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::float4),
+                  sizeof(simdtypes::float4),
                   count,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat2x2(const igl::NameHandle& uniformName,
-                                 const iglu::simdtypes::float2x2& value,
+                                 const simdtypes::float2x2& value,
                                  size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float2x2), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::float2x2), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat2x2(const igl::NameHandle& blockTypeName,
                                  const igl::NameHandle& blockInstanceName,
                                  const igl::NameHandle& memberName,
-                                 const iglu::simdtypes::float2x2& value,
+                                 const simdtypes::float2x2& value,
                                  size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   &value,
-                  sizeof(iglu::simdtypes::float2x2),
+                  sizeof(simdtypes::float2x2),
                   1,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat2x2Array(const igl::NameHandle& uniformName,
-                                      const iglu::simdtypes::float2x2* value,
+                                      const simdtypes::float2x2* value,
                                       size_t count,
                                       size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float2x2), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::float2x2), count, arrayIndex);
 }
 
 void ShaderUniforms::setFloat2x2Array(const igl::NameHandle& blockTypeName,
                                       const igl::NameHandle& blockInstanceName,
                                       const igl::NameHandle& memberName,
-                                      const iglu::simdtypes::float2x2* value,
+                                      const simdtypes::float2x2* value,
                                       size_t count,
                                       size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::float2x2),
+                  sizeof(simdtypes::float2x2),
                   count,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat3x3(const igl::NameHandle& uniformName,
-                                 const iglu::simdtypes::float3x3& value,
+                                 const simdtypes::float3x3& value,
                                  size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
   if (device_.getBackendType() == igl::BackendType::Metal ||
       device_.getBackendType() == igl::BackendType::Vulkan ||
       device_.getBackendType() == igl::BackendType::WebGPU) {
-    setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float3x3), 1, arrayIndex);
+    setUniformBytes(uniformName, &value, sizeof(simdtypes::float3x3), 1, arrayIndex);
   } else {
     // simdtypes::float3x3 has an extra float per float-vector.
     // Remove it so we can send the packed version to OpenGL
@@ -591,7 +605,7 @@ void ShaderUniforms::setFloat3x3(const igl::NameHandle& uniformName,
 void ShaderUniforms::setFloat3x3(const igl::NameHandle& blockTypeName,
                                  const igl::NameHandle& blockInstanceName,
                                  const igl::NameHandle& uniformName,
-                                 const iglu::simdtypes::float3x3& value,
+                                 const simdtypes::float3x3& value,
                                  size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
   const bool isOglBlock = device_.getBackendType() == igl::BackendType::OpenGL &&
@@ -603,7 +617,7 @@ void ShaderUniforms::setFloat3x3(const igl::NameHandle& blockTypeName,
                     blockInstanceName,
                     uniformName,
                     &value,
-                    sizeof(iglu::simdtypes::float3x3),
+                    sizeof(simdtypes::float3x3),
                     1,
                     arrayIndex);
   } else {
@@ -629,14 +643,14 @@ void ShaderUniforms::setFloat3x3(const igl::NameHandle& blockTypeName,
 }
 
 void ShaderUniforms::setFloat3x3Array(const igl::NameHandle& uniformName,
-                                      const iglu::simdtypes::float3x3* value,
+                                      const simdtypes::float3x3* value,
                                       size_t count,
                                       size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
   if (device_.getBackendType() == igl::BackendType::Metal ||
       device_.getBackendType() == igl::BackendType::Vulkan ||
       device_.getBackendType() == igl::BackendType::WebGPU) {
-    setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float3x3), count, arrayIndex);
+    setUniformBytes(uniformName, value, sizeof(simdtypes::float3x3), count, arrayIndex);
   } else {
     // simdtypes::float3x3 has an extra float per float-vector.
     // Remove it so we can send the packed version to OpenGL
@@ -659,7 +673,7 @@ void ShaderUniforms::setFloat3x3Array(const igl::NameHandle& uniformName,
 void ShaderUniforms::setFloat3x3Array(const igl::NameHandle& blockTypeName,
                                       const igl::NameHandle& blockInstanceName,
                                       const igl::NameHandle& memberName,
-                                      const iglu::simdtypes::float3x3* value,
+                                      const simdtypes::float3x3* value,
                                       size_t count,
                                       size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
@@ -673,7 +687,7 @@ void ShaderUniforms::setFloat3x3Array(const igl::NameHandle& blockTypeName,
                     blockInstanceName,
                     memberName,
                     value,
-                    sizeof(iglu::simdtypes::float3x3),
+                    sizeof(simdtypes::float3x3),
                     count,
                     arrayIndex);
   } else {
@@ -705,105 +719,95 @@ void ShaderUniforms::setFloat3x3Array(const igl::NameHandle& blockTypeName,
 }
 
 void ShaderUniforms::setFloat4x4(const igl::NameHandle& uniformName,
-                                 const iglu::simdtypes::float4x4& value,
+                                 const simdtypes::float4x4& value,
                                  size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::float4x4), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::float4x4), 1, arrayIndex);
 }
 
 void ShaderUniforms::setFloat4x4(const igl::NameHandle& blockTypeName,
                                  const igl::NameHandle& blockInstanceName,
                                  const igl::NameHandle& memberName,
-                                 const iglu::simdtypes::float4x4& value,
+                                 const simdtypes::float4x4& value,
                                  size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   &value,
-                  sizeof(iglu::simdtypes::float4x4),
+                  sizeof(simdtypes::float4x4),
                   1,
                   arrayIndex);
 }
 
 void ShaderUniforms::setFloat4x4Array(const igl::NameHandle& uniformName,
-                                      const iglu::simdtypes::float4x4* value,
+                                      const simdtypes::float4x4* value,
                                       size_t count,
                                       size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::float4x4), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::float4x4), count, arrayIndex);
 }
 
 void ShaderUniforms::setFloat4x4Array(const igl::NameHandle& blockTypeName,
                                       const igl::NameHandle& blockInstanceName,
                                       const igl::NameHandle& memberName,
-                                      const iglu::simdtypes::float4x4* value,
+                                      const simdtypes::float4x4* value,
                                       size_t count,
                                       size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::float4x4),
+                  sizeof(simdtypes::float4x4),
                   count,
                   arrayIndex);
 }
 
 void ShaderUniforms::setInt(const igl::NameHandle& uniformName,
-                            const iglu::simdtypes::int1& value,
+                            const simdtypes::int1& value,
                             size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::int1), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::int1), 1, arrayIndex);
 }
 
 void ShaderUniforms::setInt(const igl::NameHandle& blockTypeName,
                             const igl::NameHandle& blockInstanceName,
                             const igl::NameHandle& memberName,
-                            const iglu::simdtypes::int1& value,
+                            const simdtypes::int1& value,
                             size_t arrayIndex) {
-  setUniformBytes(blockTypeName,
-                  blockInstanceName,
-                  memberName,
-                  &value,
-                  sizeof(iglu::simdtypes::int1),
-                  1,
-                  arrayIndex);
+  setUniformBytes(
+      blockTypeName, blockInstanceName, memberName, &value, sizeof(simdtypes::int1), 1, arrayIndex);
 }
 
 void ShaderUniforms::setInt2(const igl::NameHandle& uniformName,
-                             const iglu::simdtypes::int2& value,
+                             const simdtypes::int2& value,
                              size_t arrayIndex) {
-  setUniformBytes(uniformName, &value, sizeof(iglu::simdtypes::int2), 1, arrayIndex);
+  setUniformBytes(uniformName, &value, sizeof(simdtypes::int2), 1, arrayIndex);
 }
 
 void ShaderUniforms::setInt2(const igl::NameHandle& blockTypeName,
                              const igl::NameHandle& blockInstanceName,
                              const igl::NameHandle& memberName,
-                             const iglu::simdtypes::int2& value,
+                             const simdtypes::int2& value,
                              size_t arrayIndex) {
-  setUniformBytes(blockTypeName,
-                  blockInstanceName,
-                  memberName,
-                  &value,
-                  sizeof(iglu::simdtypes::int2),
-                  1,
-                  arrayIndex);
+  setUniformBytes(
+      blockTypeName, blockInstanceName, memberName, &value, sizeof(simdtypes::int2), 1, arrayIndex);
 }
 
 void ShaderUniforms::setIntArray(const igl::NameHandle& uniformName,
-                                 const iglu::simdtypes::int1* value,
+                                 const simdtypes::int1* value,
                                  size_t count,
                                  size_t arrayIndex) {
-  setUniformBytes(uniformName, value, sizeof(iglu::simdtypes::int1), count, arrayIndex);
+  setUniformBytes(uniformName, value, sizeof(simdtypes::int1), count, arrayIndex);
 }
 
 void ShaderUniforms::setIntArray(const igl::NameHandle& blockTypeName,
                                  const igl::NameHandle& blockInstanceName,
                                  const igl::NameHandle& memberName,
-                                 const iglu::simdtypes::int1* value,
+                                 const simdtypes::int1* value,
                                  size_t count,
                                  size_t arrayIndex) {
   setUniformBytes(blockTypeName,
                   blockInstanceName,
                   memberName,
                   value,
-                  sizeof(iglu::simdtypes::int1),
+                  sizeof(simdtypes::int1),
                   count,
                   arrayIndex);
 }
@@ -811,7 +815,7 @@ void ShaderUniforms::setIntArray(const igl::NameHandle& blockTypeName,
 void ShaderUniforms::setTexture(const std::string& name,
                                 const std::shared_ptr<igl::ITexture>& value,
                                 const std::shared_ptr<igl::ISamplerState>& sampler,
-                                IGL_MAYBE_UNUSED size_t arrayIndex) {
+                                [[maybe_unused]] size_t arrayIndex) {
   IGL_PROFILER_FUNCTION();
   IGL_DEBUG_ASSERT(arrayIndex == 0, "texture arrays not supported");
   auto it = allTexturesByName_.find(name);
@@ -907,7 +911,16 @@ void ShaderUniforms::bindBuffer(igl::IDevice& device,
     }
 #endif
   } else {
-    if (buffer->allocation->iglBuffer) {
+    if (buffer->allocation->iglBuffer && uploadWithCommandBuffer_) {
+      // A change made after update() has not reached the buffer; the draw reads the older values.
+      if (!IGL_DEBUG_VERIFY(!buffer->allocation->dirty,
+                            "uniform buffer changed after update(): call update() before "
+                            "creating the encoder")) {
+        IGL_LOG_ERROR_ONCE("[IGL][Error] Uniform buffer %s changed after update()\n",
+                           buffer->iglBufferDesc.name.c_str());
+      }
+      encoder.bindBuffer(buffer->iglBufferDesc.bufferIndex, buffer->allocation->iglBuffer.get());
+    } else if (buffer->allocation->iglBuffer) {
       uintptr_t subAllocatedOffset = 0;
       size_t uploadSize = buffer->allocation->size;
       if (buffer->isSuballocated && buffer->currentAllocation >= 0) {
@@ -927,6 +940,23 @@ void ShaderUniforms::bindBuffer(igl::IDevice& device,
                         buffer->allocation->ptr,
                         buffer->iglBufferDesc.bufferDataSize);
     }
+  }
+}
+
+void ShaderUniforms::update(igl::ICommandBuffer& commandBuffer) {
+  IGL_PROFILER_FUNCTION();
+  if (!uploadWithCommandBuffer_) {
+    return;
+  }
+  for (const auto& allocation : allocations_) {
+    // Every buffer is written on every call, so a command buffer that is dropped before submission
+    // cannot leave a buffer behind its CPU copy.
+    if (!allocation->iglBuffer) {
+      continue;
+    }
+    commandBuffer.updateBuffer(
+        *allocation->iglBuffer, igl::BufferRange(allocation->size, 0), allocation->ptr);
+    allocation->dirty = false;
   }
 }
 

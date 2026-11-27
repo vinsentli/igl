@@ -62,6 +62,10 @@ constexpr uint32_t IGL_UNIFORM_BLOCKS_BINDING_MAX = 32;
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 constexpr uint32_t IGL_COLOR_ATTACHMENTS_MAX = 4;
 
+// maximum number of subpasses in RenderPassDesc::subpasses
+// NOLINTNEXTLINE(readability-identifier-naming)
+constexpr uint32_t IGL_SUBPASSES_MAX = 4;
+
 // See https://www.khronos.org/registry/OpenGL-Refpages/es3.1/html/glDrawElementsIndirect.xhtml,
 // https://www.khronos.org/registry/vulkan/specs/1.3-extensions/man/html/VkDrawIndexedIndirectCommand.html,
 // or https://developer.apple.com/documentation/metal/mtldrawindexedprimitivesindirectarguments.
@@ -72,8 +76,12 @@ enum class ResourceStorage {
   Private, /// Memory private to GPU access (fastest)
   Shared, /// Memory shared between CPU and GPU
   Managed, /// Memory pair synchronized between CPU and GPU
-  Memoryless /// Memory can be accessed only by the GPU and only exist temporarily during a render
-             /// pass
+  Memoryless /// Memory that only the GPU can access and that exists only during a render pass.
+             /// Memoryless textures must be single-mip 2D or 2D array attachments (optionally also
+             /// InputAttachment) that are not exportable and use optimal tiling. Load actions must
+             /// be Clear or DontCare and store actions DontCare or MsaaResolve. Uploading or
+             /// reading back the contents is invalid. Backends without tile memory fall back to
+             /// private memory.
 };
 
 enum class CullMode : uint8_t { Disabled, Front, Back };
@@ -259,7 +267,7 @@ constexpr std::underlying_type_t<E> EnumToValue(E enumerator) noexcept {
 /// MARK: - ScopeGuard
 
 // a very minimalistic version of folly/ScopeGuard.h
-namespace {
+namespace detail {
 
 enum class ScopeGuardOnExit {};
 
@@ -281,10 +289,10 @@ ScopeGuard<T> operator+(ScopeGuardOnExit /*guard*/, T&& fn) {
   return ScopeGuard<T>(std::forward<T>(fn));
 }
 
-} // namespace
+} // namespace detail
 
 #define IGL_SCOPE_EXIT \
-  auto FB_ANONYMOUS_VARIABLE(SCOPE_EXIT_STATE) = ScopeGuardOnExit() + [&]() noexcept
+  auto FB_ANONYMOUS_VARIABLE(SCOPE_EXIT_STATE) = ::igl::detail::ScopeGuardOnExit() + [&]() noexcept
 
 ///--------------------------------------
 /// MARK: - optimizedMemcpy

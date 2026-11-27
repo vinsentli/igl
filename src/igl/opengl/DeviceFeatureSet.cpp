@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <igl/Common.h>
@@ -118,7 +119,7 @@ bool isBrokenPowerVrRenderer(const char* renderer) {
          std::strncmp(renderer, "PowerVR SGX", 11) == 0;
 }
 
-// Classify Adreno (Qualcomm) timer tier from renderer string.
+// Returns the model number of an Adreno (Qualcomm) GPU, such as 530, from the renderer string.
 // Returns nullopt if renderer is not a recognized Adreno string.
 // Handles both "Adreno (TM) NNN" and newer "Adreno NNN" formats. Qualcomm
 // ships at least three vendor string variants in Android GL drivers —
@@ -126,7 +127,7 @@ bool isBrokenPowerVrRenderer(const char* renderer) {
 // (older / some OEM-tuned builds) — accept all three. Exact `strcmp`
 // here previously fell any non-"Qualcomm" variant through to the
 // default `Full` tier.
-std::optional<GpuTimerTier> classifyAdrenoTimerTier(const char* renderer, const char* vendor) {
+std::optional<int> parseAdrenoNumber(const char* renderer, const char* IGL_NULLABLE vendor) {
   if (vendor == nullptr || !isQualcommVendor(vendor)) {
     return std::nullopt;
   }
@@ -135,13 +136,39 @@ std::optional<GpuTimerTier> classifyAdrenoTimerTier(const char* renderer, const 
       std::sscanf(renderer, "Adreno %d", &adrenoNumber) != 1) {
     return std::nullopt;
   }
-  if (adrenoNumber < 620) {
+  return adrenoNumber;
+}
+
+// Classify Adreno (Qualcomm) timer tier from renderer string.
+// Returns nullopt if renderer is not a recognized Adreno string.
+std::optional<GpuTimerTier> classifyAdrenoTimerTier(const char* renderer, const char* vendor) {
+  const std::optional<int> adrenoNumber = parseAdrenoNumber(renderer, vendor);
+  if (!adrenoNumber) {
+    return std::nullopt;
+  }
+  if (*adrenoNumber < 620) {
     return GpuTimerTier::Disabled; // 3xx–619: 0 slots
   }
-  if (adrenoNumber < 640) {
+  if (*adrenoNumber < 640) {
     return GpuTimerTier::Conservative; // 620, 630: 32 slots
   }
   return GpuTimerTier::Full; // 640+: 64 slots
+}
+
+bool isMaliTRenderer(const char* renderer) {
+  int maliTNumber = 0;
+  return std::sscanf(renderer, "Mali-T%d", &maliTNumber) == 1;
+}
+
+// Mali-G600 and newer, Immortalis and Mali-G1 (any suffix, such as "Mali-G1-Ultra"): their timer
+// queries crashed Edits Android in production even with the root-cause fixes in place.
+bool isModernMaliRenderer(const char* renderer) {
+  if (std::strncmp(renderer, "Immortalis-", 11) == 0) {
+    return true;
+  }
+  int maliGNumber = 0;
+  return std::sscanf(renderer, "Mali-G%d", &maliGNumber) == 1 &&
+         (maliGNumber == 1 || maliGNumber >= 600);
 }
 
 // Classify Mali (ARM) timer tier from renderer string.
@@ -151,15 +178,17 @@ std::optional<GpuTimerTier> classifyAdrenoTimerTier(const char* renderer, const 
 // would otherwise fall through to the default `Full` tier, the same failure mode
 // that has crashed Mali-T drivers in production.
 std::optional<GpuTimerTier> classifyMaliTimerTier(const char* renderer, const char* vendor) {
-  if (vendor == nullptr || !isArmVendor(vendor)) {
+  if (renderer == nullptr || vendor == nullptr || !isArmVendor(vendor)) {
     return std::nullopt;
+  }
+  if (isModernMaliRenderer(renderer)) {
+    return GpuTimerTier::Disabled;
   }
   // Mali-T series: all are budget GPUs with broken timer query implementations.
   // Common models: T720, T760, T820, T830, T860, T880.
   // SEV S647462: these were not covered by the Mali-G pattern and fell through
   // to the Full tier default, causing SIGSEGV on driver-internal resource overflow.
-  int maliTNumber = 0;
-  if (std::sscanf(renderer, "Mali-T%d", &maliTNumber) == 1) {
+  if (isMaliTRenderer(renderer)) {
     return GpuTimerTier::Disabled;
   }
   // Mali-G series: numeric range determines tier.
@@ -173,7 +202,7 @@ std::optional<GpuTimerTier> classifyMaliTimerTier(const char* renderer, const ch
   if (maliGNumber <= 76) {
     return GpuTimerTier::Conservative; // G72, G76: 32 slots
   }
-  return GpuTimerTier::Full; // G77+: 64 slots
+  return GpuTimerTier::Full;
 }
 
 // Classify PowerVR (Imagination Technologies) timer tier from renderer string.
@@ -190,7 +219,84 @@ std::optional<GpuTimerTier> classifyPowerVrTimerTier(const char* renderer, const
   }
   return GpuTimerTier::Disabled;
 }
+
+// Samsung Xclipse (RDNA). The vendor substring covers Samsung's multiple vendor string variants
+// ("Samsung", "Samsung Electronics Co., Ltd.", "Samsung Mobile").
+bool isXclipseGpu(const char* renderer, const char* IGL_NULLABLE vendor) {
+  return vendor != nullptr && std::strstr(vendor, "Samsung") != nullptr &&
+         std::strstr(renderer, "Xclipse") != nullptr;
+}
+
+// One bit of a lazily filled cache. Threads that race on the same bit compute the same answer, so
+// the race is benign: storeCachedBit() publishes the value bit before the initialized bit, which
+// loadCachedBit() acquires before reading the value.
+template<typename T>
+bool loadCachedBit(const std::atomic<T>& cache,
+                   const std::atomic<T>& initialized,
+                   T bit,
+                   bool& value) {
+  if ((initialized.load(std::memory_order_acquire) & bit) == 0) {
+    return false;
+  }
+  value = (cache.load(std::memory_order_relaxed) & bit) != 0;
+  return true;
+}
+
+template<typename T>
+bool storeCachedBit(std::atomic<T>& cache, std::atomic<T>& initialized, T bit, bool value) {
+  if (value) {
+    cache.fetch_or(bit, std::memory_order_relaxed);
+  }
+  initialized.fetch_or(bit, std::memory_order_release);
+  return value;
+}
 } // namespace
+
+std::optional<GpuTimerTier> parseGpuTimerTierOverride(const char* IGL_NULLABLE value) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  if (std::strcmp(value, "full") == 0) {
+    return GpuTimerTier::Full;
+  }
+  if (std::strcmp(value, "conservative") == 0) {
+    return GpuTimerTier::Conservative;
+  }
+  if (std::strcmp(value, "disabled") == 0) {
+    return GpuTimerTier::Disabled;
+  }
+  return std::nullopt;
+}
+
+std::optional<GpuTimerTier> getGpuTimerTierDebugOverride() {
+#if IGL_DEBUG
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  return parseGpuTimerTierOverride(std::getenv(kGpuTimerTierOverrideEnvVar));
+#else
+  return std::nullopt;
+#endif
+}
+
+bool isExcludedFromGpuTimerTierOverride(const char* IGL_NULLABLE renderer,
+                                        const char* IGL_NULLABLE vendor) {
+  if (renderer == nullptr || vendor == nullptr) {
+    return true;
+  }
+  if (isArmVendor(vendor)) {
+    return isMaliTRenderer(renderer) || isModernMaliRenderer(renderer);
+  }
+  if (isImaginationVendor(vendor)) {
+    return isBrokenPowerVrRenderer(renderer);
+  }
+  return isXclipseGpu(renderer, vendor);
+}
+
+GpuTimerTier applyGpuTimerTierOverride(GpuTimerTier tierOverride,
+                                       const char* IGL_NULLABLE renderer,
+                                       const char* IGL_NULLABLE vendor) {
+  return isExcludedFromGpuTimerTierOverride(renderer, vendor) ? GpuTimerTier::Disabled
+                                                              : tierOverride;
+}
 
 GpuTimerTier classifyGpuTimerTier(const char* renderer, const char* vendor) {
   if (renderer == nullptr) {
@@ -213,16 +319,51 @@ GpuTimerTier classifyGpuTimerTier(const char* renderer, const char* vendor) {
     return *tier;
   }
 
-  // Samsung Xclipse (RDNA): SEV S647462 — Conservative (32 slots) was
-  // insufficient; must be Disabled. Vendor substring covers Samsung's
-  // multiple vendor string variants ("Samsung", "Samsung Electronics Co.,
-  // Ltd.", "Samsung Mobile").
-  if (vendor != nullptr && std::strstr(vendor, "Samsung") != nullptr &&
-      std::strstr(renderer, "Xclipse") != nullptr) {
+  // Samsung Xclipse: SEV S647462 — Conservative (32 slots) was insufficient; must be Disabled.
+  if (isXclipseGpu(renderer, vendor)) {
     return GpuTimerTier::Disabled;
   }
 
   return GpuTimerTier::Full;
+}
+
+bool hasBrokenFramebufferFetch(const char* renderer, const char* vendor) {
+  if (renderer == nullptr) {
+    return false;
+  }
+  // The Adreno 5xx drivers advertise the extension, but fetching from the framebuffer is broken
+  const std::optional<int> adrenoNumber = parseAdrenoNumber(renderer, vendor);
+  return adrenoNumber.has_value() && *adrenoNumber >= 500 && *adrenoNumber < 600;
+}
+
+bool hasBrokenMultisampledRenderToTexture(const char* renderer, const char* vendor) {
+  if (renderer == nullptr) {
+    return false;
+  }
+  // These Adreno drivers advertise the extension but render incorrectly with it. ANGLE disables it
+  // on the Adreno 4xx and 5xx for several Android versions, and Skia disables MSAA on the Adreno
+  // 615 and 620. The Android version is unknown here, so every Adreno 4xx and 5xx counts as broken.
+  const std::optional<int> adrenoNumber = parseAdrenoNumber(renderer, vendor);
+  return adrenoNumber.has_value() && ((*adrenoNumber >= 400 && *adrenoNumber < 600) ||
+                                      *adrenoNumber == 615 || *adrenoNumber == 620);
+}
+
+bool containsExtensionToken(std::string_view extensions, std::string_view extension) {
+  if (extension.empty()) {
+    return false;
+  }
+  std::string_view remaining = extensions;
+  while (!remaining.empty()) {
+    const size_t tokenEnd = remaining.find(' ');
+    if (remaining.substr(0, tokenEnd) == extension) {
+      return true;
+    }
+    if (tokenEnd == std::string_view::npos) {
+      break;
+    }
+    remaining.remove_prefix(tokenEnd + 1);
+  }
+  return false;
 }
 
 bool DeviceFeatureSet::usesOpenGLES() noexcept {
@@ -319,6 +460,13 @@ bool DeviceFeatureSet::isSupported(const std::string& extensionName) const {
   }
 }
 
+bool DeviceFeatureSet::isSupportedExact(const std::string& extensionName) const {
+  if (!extensions_.empty()) {
+    return containsExtensionToken(extensions_, extensionName);
+  }
+  return supportedExtensions_.find(extensionName) != supportedExtensions_.end();
+}
+
 bool DeviceFeatureSet::isExtensionSupported(Extensions extension) const {
   switch (extension) {
   case Extensions::AppleRgb422:
@@ -343,6 +491,10 @@ bool DeviceFeatureSet::isExtensionSupported(Extensions extension) const {
     return hasESExtension(*this, "GL_EXT_discard_framebuffer");
   case Extensions::DrawBuffers:
     return hasESExtension(*this, "GL_EXT_draw_buffers");
+  case Extensions::DrawBuffersIndexedExt:
+    return hasESExtension(*this, "GL_EXT_draw_buffers_indexed");
+  case Extensions::DrawBuffersIndexedOes:
+    return hasESExtension(*this, "GL_OES_draw_buffers_indexed");
   case Extensions::Es2Compatibility:
     return hasDesktopExtension(*this, "GL_ARB_ES2_compatibility");
   case Extensions::FramebufferBlit:
@@ -358,7 +510,8 @@ bool DeviceFeatureSet::isExtensionSupported(Extensions extension) const {
   case Extensions::MultiSampleApple:
     return hasESExtension(*this, "GL_APPLE_framebuffer_multisample");
   case Extensions::MultiSampleExt:
-    return hasESExtension(*this, "GL_EXT_multisampled_render_to_texture");
+    // This name is a prefix of GL_EXT_multisampled_render_to_texture2, so match it as a whole
+    return usesOpenGLES() && isSupportedExact("GL_EXT_multisampled_render_to_texture");
   case Extensions::MultiSampleExt2:
     return hasESExtension(*this, "GL_EXT_multisampled_render_to_texture2");
   case Extensions::MultiSampleImg:
@@ -369,6 +522,10 @@ bool DeviceFeatureSet::isExtensionSupported(Extensions extension) const {
     return hasDesktopOrESExtension(*this, "GL_ARB_polygon_offset_clamp");
   case Extensions::RequiredInternalFormat:
     return hasESExtension(*this, "GL_OES_required_internalformat");
+  case Extensions::ShaderFramebufferFetch:
+    // This name is a prefix of GL_EXT_shader_framebuffer_fetch_non_coherent, whose reads are not
+    // coherent with earlier writes
+    return isSupportedExact("GL_EXT_shader_framebuffer_fetch");
   case Extensions::ShaderImageLoadStore:
     return hasESExtension(*this, "GL_EXT_shader_image_load_store");
   case Extensions::Srgb:
@@ -413,9 +570,22 @@ GpuTimerTier DeviceFeatureSet::getGpuTimerTier() const {
   if (!hasExtension(Extensions::TimerQuery)) {
     return GpuTimerTier::Disabled;
   }
+  if (const auto tierOverride = getGpuTimerTierDebugOverride()) {
+    return *tierOverride;
+  }
   const auto* renderer = reinterpret_cast<const char*>(glContext_.getString(GL_RENDERER));
   const auto* vendor = reinterpret_cast<const char*>(glContext_.getString(GL_VENDOR));
   return classifyGpuTimerTier(renderer, vendor);
+}
+
+GpuTimerTier DeviceFeatureSet::getGpuTimerTierWithOverride(GpuTimerTier tierOverride) const {
+  IGL_PROFILER_FUNCTION();
+  if (!hasExtension(Extensions::TimerQuery)) {
+    return GpuTimerTier::Disabled;
+  }
+  const auto* renderer = reinterpret_cast<const char*>(glContext_.getString(GL_RENDERER));
+  const auto* vendor = reinterpret_cast<const char*>(glContext_.getString(GL_VENDOR));
+  return applyGpuTimerTierOverride(tierOverride, renderer, vendor);
 }
 
 uint32_t DeviceFeatureSet::getTimerQueryMaxSlots() const {
@@ -605,6 +775,21 @@ bool DeviceFeatureSet::isFeatureSupportedMiscGroup(DeviceFeatures feature) const
   case DeviceFeatures::Timers:
     return hasExtension(Extensions::TimerQuery);
 
+  case DeviceFeatures::Subpasses: {
+    // Framebuffer fetch lets a subpass read the attachments that earlier subpasses wrote, and
+    // indexed color masks and blending give each attachment its own state. Desktop OpenGL needs
+    // 4.0 for the explicit fragment output locations of GLSL 4.00 and for the per-draw-buffer
+    // blend functions.
+    if (!hasDesktopOrESVersion(*this, GLVersion::v4_0, GLVersion::v3_0_ES) ||
+        !hasExtension(Extensions::ShaderFramebufferFetch) ||
+        !hasInternalFeature(InternalFeatures::DrawBuffersIndexed)) {
+      return false;
+    }
+    const auto* renderer = reinterpret_cast<const char*>(glContext_.getString(GL_RENDERER));
+    const auto* vendor = reinterpret_cast<const char*>(glContext_.getString(GL_VENDOR));
+    return !hasBrokenFramebufferFetch(renderer, vendor);
+  }
+
   case DeviceFeatures::DynamicCullMode:
   case DeviceFeatures::DynamicFrontFacingWinding:
   case DeviceFeatures::DynamicVertexBufferStride:
@@ -622,6 +807,7 @@ bool DeviceFeatureSet::isFeatureSupported(DeviceFeatures feature) const {
   switch (feature) {
   case DeviceFeatures::CopyBuffer:
   case DeviceFeatures::FillBuffer:
+  case DeviceFeatures::UpdateBuffer:
   case DeviceFeatures::MultiSampleResolve:
   case DeviceFeatures::MeshShaders:
   case DeviceFeatures::TextureViews:
@@ -632,6 +818,8 @@ bool DeviceFeatureSet::isFeatureSupported(DeviceFeatures feature) const {
   case DeviceFeatures::ShaderLibrary:
   case DeviceFeatures::BindBytes:
   case DeviceFeatures::ValidationLayersEnabled:
+  case DeviceFeatures::MemorylessAttachments:
+  case DeviceFeatures::MultiviewSubpasses:
     return false;
 
   case DeviceFeatures::BindUniform:
@@ -769,6 +957,12 @@ bool DeviceFeatureSet::isInternalFeatureSupported(InternalFeatures feature) cons
     return hasDesktopOrESVersion(*this, GLVersion::v4_3, GLVersion::v3_2_ES) ||
            hasExtension(Extensions::Debug);
 
+  case InternalFeatures::DrawBuffersIndexed:
+    // The functions for the draw buffer state are core from OpenGL 4.0 and OpenGL ES 3.2
+    return hasDesktopOrESVersion(*this, GLVersion::v4_0, GLVersion::v3_2_ES) ||
+           hasExtension(Extensions::DrawBuffersIndexedOes) ||
+           hasExtension(Extensions::DrawBuffersIndexedExt);
+
   case InternalFeatures::FramebufferBlit:
     // TODO: Add support for GL_ANGLE_framebuffer_blit
     return hasDesktopOrESVersionOrExtension(
@@ -782,10 +976,24 @@ bool DeviceFeatureSet::isInternalFeatureSupported(InternalFeatures feature) cons
   case InternalFeatures::GetStringi:
     return hasDesktopOrESVersion(*this, GLVersion::v3_0, GLVersion::v3_0_ES);
 
+  case InternalFeatures::InternalFormatQuery:
+    return hasDesktopOrESVersionOrExtension(
+        *this, GLVersion::v4_2, GLVersion::v3_0_ES, "GL_ARB_internalformat_query");
+
   case InternalFeatures::InvalidateFramebuffer:
     return hasDesktopOrESVersion(*this, GLVersion::v4_3, GLVersion::v3_0_ES) ||
            hasExtension(Extensions::InvalidateSubdata) ||
            hasExtension(Extensions::DiscardFramebuffer);
+
+  case InternalFeatures::MultisampledRenderToTexture: {
+    if (!usesOpenGLES() ||
+        (!hasExtension(Extensions::MultiSampleExt) && !hasExtension(Extensions::MultiSampleImg))) {
+      return false;
+    }
+    const auto* renderer = reinterpret_cast<const char*>(glContext_.getString(GL_RENDERER));
+    const auto* vendor = reinterpret_cast<const char*>(glContext_.getString(GL_VENDOR));
+    return !hasBrokenMultisampledRenderToTexture(renderer, vendor);
+  }
 
   case InternalFeatures::PolygonFillMode:
     return hasDesktopVersion(*this, GLVersion::v2_0);
@@ -1319,14 +1527,12 @@ bool DeviceFeatureSet::hasExtension(Extensions extension) const {
   const uint64_t extensionIndex = static_cast<uint64_t>(extension);
   IGL_DEBUG_ASSERT(extensionIndex < 64);
   const uint64_t extensionBit = 1ULL << extensionIndex;
-  if ((extensionCacheInitialized_ & extensionBit) == 0) {
-    if (isExtensionSupported(extension)) {
-      extensionCache_ |= extensionBit;
-    }
-    extensionCacheInitialized_ |= extensionBit;
+  bool supported = false;
+  if (loadCachedBit(extensionCache_, extensionCacheInitialized_, extensionBit, supported)) {
+    return supported;
   }
-
-  return (extensionCache_ & extensionBit) != 0;
+  return storeCachedBit(
+      extensionCache_, extensionCacheInitialized_, extensionBit, isExtensionSupported(extension));
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -1334,28 +1540,27 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   const uint64_t featureIndex = static_cast<uint64_t>(feature);
   IGL_DEBUG_ASSERT(featureIndex < 64);
   const uint64_t featureBit = 1ULL << featureIndex;
-  if ((featureCacheInitialized_ & featureBit) == 0) {
-    if (isFeatureSupported(feature)) {
-      featureCache_ |= featureBit;
-    }
-    featureCacheInitialized_ |= featureBit;
+  bool supported = false;
+  if (loadCachedBit(featureCache_, featureCacheInitialized_, featureBit, supported)) {
+    return supported;
   }
-
-  return (featureCache_ & featureBit) != 0;
+  return storeCachedBit(
+      featureCache_, featureCacheInitialized_, featureBit, isFeatureSupported(feature));
 }
 
 bool DeviceFeatureSet::hasInternalFeature(InternalFeatures feature) const {
   const uint32_t featureIndex = static_cast<uint32_t>(feature);
   IGL_DEBUG_ASSERT(featureIndex < 32);
   const uint32_t featureBit = 1u << featureIndex;
-  if ((internalFeatureCacheInitialized_ & featureBit) == 0) {
-    if (isInternalFeatureSupported(feature)) {
-      internalFeatureCache_ |= featureBit;
-    }
-    internalFeatureCacheInitialized_ |= featureBit;
+  bool supported = false;
+  if (loadCachedBit(
+          internalFeatureCache_, internalFeatureCacheInitialized_, featureBit, supported)) {
+    return supported;
   }
-
-  return (internalFeatureCache_ & featureBit) != 0;
+  return storeCachedBit(internalFeatureCache_,
+                        internalFeatureCacheInitialized_,
+                        featureBit,
+                        isInternalFeatureSupported(feature));
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -1363,14 +1568,14 @@ bool DeviceFeatureSet::hasTextureFeature(TextureFeatures feature) const {
   const uint64_t featureIndex = static_cast<uint64_t>(feature);
   IGL_DEBUG_ASSERT(featureIndex < 64);
   const uint64_t featureBit = 1ULL << featureIndex;
-  if ((textureFeatureCacheInitialized_ & featureBit) == 0) {
-    if (isTextureFeatureSupported(feature)) {
-      textureFeatureCache_ |= featureBit;
-    }
-    textureFeatureCacheInitialized_ |= featureBit;
+  bool supported = false;
+  if (loadCachedBit(textureFeatureCache_, textureFeatureCacheInitialized_, featureBit, supported)) {
+    return supported;
   }
-
-  return (textureFeatureCache_ & featureBit) != 0;
+  return storeCachedBit(textureFeatureCache_,
+                        textureFeatureCacheInitialized_,
+                        featureBit,
+                        isTextureFeatureSupported(feature));
 }
 
 bool DeviceFeatureSet::hasRequirement(DeviceRequirement requirement) const {
@@ -1445,6 +1650,11 @@ bool DeviceFeatureSet::hasInternalRequirementMiscGroup(InternalRequirement requi
   switch (requirement) {
   case InternalRequirement::DrawBuffersExtReq:
     return usesOpenGLES() && !hasESVersion(*this, GLVersion::v3_0_ES);
+
+  case InternalRequirement::DrawBuffersIndexedExtReq:
+    // The functions for the draw buffer state are core from OpenGL ES 3.2; before that they need
+    // one of the extensions
+    return usesOpenGLES() && !hasESVersion(*this, GLVersion::v3_2_ES);
 
   case InternalRequirement::Depth24Stencil8Unsized:
     return usesOpenGLES() && !hasESVersion(*this, GLVersion::v3_0_ES);
@@ -2336,9 +2546,14 @@ ICapabilities::TextureFormatCapabilities DeviceFeatureSet::getTextureFormatCapab
       !hasTextureFeature(TextureFeatures::Depth32FStencil8)) {
     format = TextureFormat::S8_UInt_Z24_UNorm;
   }
-  const auto it = textureCapabilityCache_.find(format);
-  if (it != textureCapabilityCache_.end()) {
-    return it->second;
+  {
+    // Held only around the lookup and the insertion below: computing capabilities queries other
+    // features, which must not run under this lock.
+    const std::lock_guard<std::mutex> lock(textureCapabilityCacheMutex_);
+    const auto it = textureCapabilityCache_.find(format);
+    if (it != textureCapabilityCache_.end()) {
+      return it->second;
+    }
   }
 
   const auto unsupported = ICapabilities::TextureFormatCapabilityBits::Unsupported;
@@ -2474,10 +2689,11 @@ ICapabilities::TextureFormatCapabilities DeviceFeatureSet::getTextureFormatCapab
   // @fb-only
   // @fb-only
   default:
-    // We are relying on the fact that TextureFormatCapabilities::Unsupported is 0
-    return textureCapabilityCache_[format];
+    // Cached as unsupported, like every format no case above handles.
+    break;
   };
 
+  const std::lock_guard<std::mutex> lock(textureCapabilityCacheMutex_);
   textureCapabilityCache_[format] = capabilities;
   return capabilities;
 }

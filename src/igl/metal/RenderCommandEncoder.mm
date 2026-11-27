@@ -101,7 +101,7 @@ void RenderCommandEncoder::initialize(const std::shared_ptr<CommandBuffer>& comm
 
     const auto& iglResolveTexture = attachment.resolveTexture;
     if (iglResolveTexture &&
-        renderPass.colorAttachments[index].storeAction == igl::StoreAction::MsaaResolve) {
+        renderPass.colorAttachments[index].storeAction == StoreAction::MsaaResolve) {
       metalColorAttachment.resolveTexture = static_cast<Texture&>(*iglResolveTexture).get();
     }
 
@@ -127,7 +127,7 @@ void RenderCommandEncoder::initialize(const std::shared_ptr<CommandBuffer>& comm
     metalRenderPassDesc.depthAttachment.clearDepth = renderPass.depthAttachment.clearDepth;
 
     if (desc.depthAttachment.resolveTexture &&
-        renderPass.depthAttachment.storeAction == igl::StoreAction::MsaaResolve) {
+        renderPass.depthAttachment.storeAction == StoreAction::MsaaResolve) {
       metalRenderPassDesc.depthAttachment.resolveTexture =
           static_cast<Texture&>(*desc.depthAttachment.resolveTexture).get();
     }
@@ -144,7 +144,7 @@ void RenderCommandEncoder::initialize(const std::shared_ptr<CommandBuffer>& comm
     metalRenderPassDesc.stencilAttachment.clearStencil = renderPass.stencilAttachment.clearStencil;
 
     if (desc.stencilAttachment.resolveTexture &&
-        renderPass.stencilAttachment.storeAction == igl::StoreAction::MsaaResolve) {
+        renderPass.stencilAttachment.storeAction == StoreAction::MsaaResolve) {
       metalRenderPassDesc.stencilAttachment.resolveTexture =
           static_cast<Texture&>(*desc.stencilAttachment.resolveTexture).get();
     }
@@ -209,6 +209,10 @@ void RenderCommandEncoder::initialize(const std::shared_ptr<CommandBuffer>& comm
       }
     }
   }
+  // CommandBuffer has validated the subpasses
+  if (!renderPass.subpasses.empty()) {
+    numSubpasses_ = static_cast<uint32_t>(renderPass.subpasses.size());
+  }
 }
 
 std::unique_ptr<RenderCommandEncoder> RenderCommandEncoder::create(
@@ -225,10 +229,28 @@ std::unique_ptr<RenderCommandEncoder> RenderCommandEncoder::create(
 
 void RenderCommandEncoder::endEncoding() {
   IGL_PROFILER_FUNCTION();
+  IGL_DEBUG_ASSERT(currentSubpass_ + 1 == numSubpasses_,
+                   "nextSubpass() must be called RenderPassDesc::subpasses.size() - 1 times before "
+                   "endEncoding()");
   // @fb-only
   // @fb-only
   [encoder_ endEncoding];
   encoder_ = nil;
+}
+
+void RenderCommandEncoder::nextSubpass() {
+  IGL_PROFILER_FUNCTION();
+  if (!IGL_DEBUG_VERIFY(encoder_)) {
+    return;
+  }
+  if (currentSubpass_ + 1 >= numSubpasses_) {
+    IGL_DEBUG_ABORT(
+        "nextSubpass() was called more than RenderPassDesc::subpasses.size() - 1 times");
+    return;
+  }
+  // No Metal command is needed: the subpasses share this encoder, and programmable blending orders
+  // the color attachment reads and writes of its draws at each pixel.
+  ++currentSubpass_;
 }
 
 void RenderCommandEncoder::pushDebugGroupLabel(const char* label, const Color& /*color*/) const {
@@ -514,7 +536,7 @@ void RenderCommandEncoder::bindTexture(size_t index, uint8_t bindTarget, ITextur
 }
 
 void RenderCommandEncoder::bindTexture(size_t index, ITexture* texture) {
-  bindTexture(index, igl::BindTarget::kFragment, texture);
+  bindTexture(index, BindTarget::kFragment, texture);
 }
 
 void RenderCommandEncoder::bindUniform(const UniformDesc& /*uniformDesc*/, const void* /*data*/) {

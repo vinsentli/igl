@@ -22,7 +22,7 @@ void PipelineState::initializeSpvModuleInfoFromShaderStages(const VulkanContext&
   VkShaderStageFlags pushConstantStageFlags = 0;
 
   switch (shaderStagesType) {
-  case igl::ShaderStagesType::Compute: {
+  case ShaderStagesType::Compute: {
     // compute
     auto* smComp = static_cast<ShaderModule*>(stages->getComputeModule().get());
 
@@ -33,7 +33,7 @@ void PipelineState::initializeSpvModuleInfoFromShaderStages(const VulkanContext&
     stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushConstantStageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   } break;
-  case igl::ShaderStagesType::Render: {
+  case ShaderStagesType::Render: {
     auto* smVert = static_cast<ShaderModule*>(stages->getVertexModule().get());
     auto* smFrag = static_cast<ShaderModule*>(stages->getFragmentModule().get());
 
@@ -49,7 +49,7 @@ void PipelineState::initializeSpvModuleInfoFromShaderStages(const VulkanContext&
     stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushConstantStageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   } break;
-  case igl::ShaderStagesType::RenderMeshShader: {
+  case ShaderStagesType::RenderMeshShader: {
     auto* smTask = static_cast<ShaderModule*>(stages->getTaskModule().get());
     auto* smMesh = static_cast<ShaderModule*>(stages->getMeshModule().get());
     auto* smFrag = static_cast<ShaderModule*>(stages->getFragmentModule().get());
@@ -193,10 +193,10 @@ PipelineState::PipelineState(
   }
   // 2. Bindless descriptors are managed in VulkanContext
 
-  // 3. Storage images
+  // 3. Storage images and input attachments
   {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
-    bindings.reserve(info.images.size());
+    bindings.reserve(info.images.size() + info.inputAttachments.size());
     for (const auto& t : info.images) {
       const uint32_t loc = t.bindingLocation;
       bindings.emplace_back(VkDescriptorSetLayoutBinding{
@@ -206,6 +206,15 @@ PipelineState::PipelineState(
           .stageFlags = stageFlags,
       });
     }
+    for (const auto& a : info.inputAttachments) {
+      // VUID-VkDescriptorSetLayoutBinding-descriptorType-01510: fragment only
+      bindings.emplace_back(VkDescriptorSetLayoutBinding{
+          .binding = a.bindingLocation,
+          .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+          .descriptorCount = 1,
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      });
+    }
     std::vector<VkDescriptorBindingFlags> bindingFlags(bindings.size());
     dslStorageImages = std::make_unique<VulkanDescriptorSetLayout>(
         ctx,
@@ -213,7 +222,8 @@ PipelineState::PipelineState(
         static_cast<uint32_t>(bindings.size()),
         bindings.data(),
         bindingFlags.data(),
-        IGL_FORMAT("Descriptor Set Layout (STORAGE_IMAGE): {}", debugName).c_str());
+        IGL_FORMAT("Descriptor Set Layout (STORAGE_IMAGE, INPUT_ATTACHMENT): {}", debugName)
+            .c_str());
   }
 }
 

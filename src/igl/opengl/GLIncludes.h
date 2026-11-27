@@ -61,6 +61,7 @@
 #elif IGL_PLATFORM_EMSCRIPTEN
   #include <GLES2/gl2.h> // IWYU pragma: export
   #include <GLES2/gl2ext.h> // IWYU pragma: export
+  #include <GLES3/gl3.h> // IWYU pragma: export
 #endif
 // clang-format on
 
@@ -411,6 +412,9 @@
 #endif
 #ifndef GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
 #define GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE 0x8217
+#endif
+#ifndef GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT 0x8D6C
 #endif
 #ifndef GL_FRAMEBUFFER_BARRIER_BIT
 #define GL_FRAMEBUFFER_BARRIER_BIT 0x400

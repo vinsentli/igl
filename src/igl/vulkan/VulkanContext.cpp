@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -34,6 +35,7 @@
 #include <igl/SamplerState.h>
 #include <igl/glslang/GlslCompiler.h>
 #include <igl/vulkan/Buffer.h>
+#include <igl/vulkan/CommandBuffer.h>
 #include <igl/vulkan/RenderPipelineState.h>
 #include <igl/vulkan/ResourcesBinder.h>
 #include <igl/vulkan/SamplerState.h>
@@ -72,7 +74,7 @@ const uint32_t kBinding_SamplerShadow = 5;
 const uint32_t kBinding_StorageImages = 6;
 // NOLINTEND(readability-identifier-naming)
 
-#if !IGL_PLATFORM_APPLE
+#if !IGL_PLATFORM_IOS
 VKAPI_ATTR VkBool32 VKAPI_CALL
 vulkanDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT msgSeverity,
                     VkDebugUtilsMessageTypeFlagsEXT msgType,
@@ -147,7 +149,7 @@ vulkanDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT msgSeverity,
 
   return VK_FALSE;
 }
-#endif // !IGL_PLATFORM_ANDROID
+#endif // !IGL_PLATFORM_IOS
 
 std::vector<VkFormat> getCompatibleDepthStencilFormats(igl::TextureFormat format) {
   // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
@@ -310,7 +312,7 @@ class DescriptorPoolsArena final {
     device_(ctx.getVkDevice()),
     numTypes_(1),
     types_{type},
-    numDescriptorsPerDSet_(numDescriptorsPerDSet),
+    numDescriptorsPerDSet_{numDescriptorsPerDSet, 0},
     dsl_(dsl) {
     IGL_DEBUG_ASSERT(debugName);
     dpDebugName_ = IGL_FORMAT("Descriptor Pool: {}", debugName ? debugName : "");
@@ -321,11 +323,27 @@ class DescriptorPoolsArena final {
                        VkDescriptorSetLayout dsl,
                        uint32_t numDescriptorsPerDSet,
                        const char* debugName) :
+    DescriptorPoolsArena(ctx,
+                         type0,
+                         type1,
+                         dsl,
+                         numDescriptorsPerDSet,
+                         numDescriptorsPerDSet,
+                         debugName) {}
+  // `numDescriptorsPerDSet0` and `numDescriptorsPerDSet1` are the numbers of descriptors of `type0`
+  // and `type1` in a descriptor set
+  DescriptorPoolsArena(const VulkanContext& ctx,
+                       VkDescriptorType type0,
+                       VkDescriptorType type1,
+                       VkDescriptorSetLayout dsl,
+                       uint32_t numDescriptorsPerDSet0,
+                       uint32_t numDescriptorsPerDSet1,
+                       const char* debugName) :
     ctx_(ctx),
     device_(ctx.getVkDevice()),
     numTypes_(2),
     types_{type0, type1},
-    numDescriptorsPerDSet_(numDescriptorsPerDSet),
+    numDescriptorsPerDSet_{numDescriptorsPerDSet0, numDescriptorsPerDSet1},
     dsl_(dsl) {
     IGL_DEBUG_ASSERT(debugName);
     dpDebugName_ = IGL_FORMAT("Descriptor Pool: {}", debugName ? debugName : "");
@@ -336,7 +354,13 @@ class DescriptorPoolsArena final {
   DescriptorPoolsArena& operator=(DescriptorPoolsArena&&) = delete;
   // NOLINTNEXTLINE(bugprone-exception-escape)
   ~DescriptorPoolsArena() {
-    extinct_.push_back({.pool = pool_, .handle = {}});
+    if (pool_ != VK_NULL_HANDLE) {
+      extinct_.push_back({.pool = pool_, .handle = {}});
+    }
+    // releasePools() handed them over
+    if (extinct_.empty()) {
+      return;
+    }
     ctx_.deferredTask(std::packaged_task<void()>(
         [extinct = std::move(extinct_), vf = ctx_.vf_, device = device_]() {
           for (const auto& p : extinct) {
@@ -346,6 +370,19 @@ class DescriptorPoolsArena final {
   }
   [[nodiscard]] VkDescriptorSetLayout getVkDescriptorSetLayout() const {
     return dsl_;
+  }
+  // Moves the descriptor pools of the arena into `pools`, for their new owner to destroy them
+  void releasePools(std::vector<VkDescriptorPool>& pools) {
+    for (const ExtinctDescriptorPool& p : extinct_) {
+      pools.push_back(p.pool);
+    }
+    extinct_.clear();
+    if (pool_ != VK_NULL_HANDLE) {
+      pools.push_back(pool_);
+    }
+    pool_ = VK_NULL_HANDLE;
+    allocatedDSet_.clear();
+    numRemainingDSetsInPool_ = 0;
   }
   // @fb-only
   [[nodiscard]] VkDescriptorSet getNextDescriptorSet(
@@ -434,7 +471,10 @@ class DescriptorPoolsArena final {
     VkDescriptorPoolSize poolSizes[IGL_ARRAY_NUM_ELEMENTS(types_)];
     for (uint32_t i = 0; i != numTypes_; i++) {
       poolSizes[i] = VkDescriptorPoolSize{
-          types_[i], numDescriptorsPerDSet_ ? kNumDSetsPerPool * numDescriptorsPerDSet_ : 1u};
+          .type = types_[i],
+          .descriptorCount =
+              numDescriptorsPerDSet_[i] ? kNumDSetsPerPool * numDescriptorsPerDSet_[i] : 1u,
+      };
     }
     VK_ASSERT(ivkCreateDescriptorPool(&ctx_.vf_,
                                       device_,
@@ -479,7 +519,8 @@ private:
   bool isNewPool_ = true; // is a new created pool or an old cached pool
   const uint32_t numTypes_ = 0;
   VkDescriptorType types_[2] = {VK_DESCRIPTOR_TYPE_MAX_ENUM, VK_DESCRIPTOR_TYPE_MAX_ENUM};
-  const uint32_t numDescriptorsPerDSet_ = 0;
+  // the number of descriptors of types_[i] in a descriptor set
+  const std::array<uint32_t, 2> numDescriptorsPerDSet_ = {};
   uint32_t numRemainingDSetsInPool_ = 0;
   std::string dpDebugName_;
 
@@ -500,6 +541,16 @@ inline size_t alignUp(size_t value, size_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+uint32_t queryTimestampValidBits(const VulkanFunctionTable& vf,
+                                 VkPhysicalDevice physicalDevice,
+                                 uint32_t queueFamilyIndex) {
+  uint32_t numFamilies = 0;
+  vf.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &numFamilies, nullptr);
+  std::vector<VkQueueFamilyProperties> families(numFamilies);
+  vf.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &numFamilies, families.data());
+  return queueFamilyIndex < numFamilies ? families[queueFamilyIndex].timestampValidBits : 0;
+}
+
 class DescriptorBuffersArena final {
  public:
   explicit DescriptorBuffersArena(const VulkanContext& ctx) : ctx_(ctx) {
@@ -512,33 +563,49 @@ class DescriptorBuffersArena final {
     buffer_ = createNewBuffer();
   }
 
-  DescriptorBuffer& getDescriptorBuffer(size_t requireSize,
+  /// Whether the first descriptor buffer was created.
+  [[nodiscard]] bool valid() const {
+    return buffer_.buffer != nullptr;
+  }
+
+  /// Returns null when a new descriptor buffer is needed and cannot be created. The arena is then
+  /// untouched (the replacement is obtained before anything changes), so a later call retries.
+  // @fb-only
+  DescriptorBuffer* getDescriptorBuffer(size_t requireSize,
                                         size_t alignment,
                                         VulkanImmediateCommands& ic,
                                         VulkanImmediateCommands::SubmitHandle nextSubmitHandle) {
     IGL_DEBUG_ASSERT(requireSize && alignment);
-    IGL_DEBUG_ASSERT(requireSize <= bufferSize_);
-    buffer_.offset = alignUp(buffer_.offset, alignment);
-    if ((buffer_.offset + requireSize) <= bufferSize_) {
-      return buffer_;
+    IGL_DEBUG_ASSERT(requireSize <= kBufferSize);
+    const size_t alignedOffset = alignUp(buffer_.offset, alignment);
+    if ((alignedOffset + requireSize) <= kBufferSize) {
+      buffer_.offset = alignedOffset;
+      return &buffer_;
+    }
+
+    // An earlier buffer whose submission has finished can be reused; otherwise a new one is made.
+    bool canReuse = false;
+    DescriptorBuffer replacement;
+    if (!extinct_.empty() && extinct_.front().handle != nextSubmitHandle &&
+        ic.isReady(extinct_.front().handle)) {
+      replacement = extinct_.front();
+      canReuse = true;
+    } else {
+      replacement = createNewBuffer();
+    }
+    if (replacement.buffer == nullptr) {
+      return nullptr;
     }
 
     buffer_.handle = nextSubmitHandle;
     extinct_.push_back(buffer_);
-
-    if (extinct_.size() > 1 && extinct_.front().handle != nextSubmitHandle) {
-      DescriptorBuffer p = extinct_.front();
-      if (ic.isReady(p.handle)) {
-        buffer_ = p;
-        buffer_.offset = 0;
-        buffer_.bindCmdBuffer = VK_NULL_HANDLE;
-        extinct_.pop_front();
-        return buffer_;
-      }
+    if (canReuse) {
+      extinct_.pop_front();
+      replacement.offset = 0;
+      replacement.bindCmdBuffer = VK_NULL_HANDLE;
     }
-
-    buffer_ = createNewBuffer();
-    return buffer_;
+    buffer_ = std::move(replacement);
+    return &buffer_;
   }
 
  private:
@@ -650,11 +717,10 @@ struct DescriptorSetLayoutCacheKeyHash {
 
 } // namespace
 
-struct VulkanContextImpl final {
-  std::thread::id contextThread = std::this_thread::get_id();
-
-  // Vulkan Memory Allocator
-  VmaAllocator vma = VK_NULL_HANDLE;
+// The descriptor pool arenas of the descriptor set layouts. A reusable command buffer has arenas of
+// its own, whose descriptor sets live as long as its recordings.
+// @fb-only
+struct DescriptorPoolsArenas final {
   // :)
   std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena<TexturesKey>>>
       arenaCombinedImageSamplers;
@@ -662,6 +728,7 @@ struct VulkanContextImpl final {
       arenaBuffers;
   std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena<StorageImagesKey>>>
       arenaStorageImages;
+<<<<<<< HEAD
   // Cache of VkDescriptorSetLayout handles keyed by their descriptor bindings/flags. Since the
   // engine only uses a handful of distinct binding layouts, this collapses per-pipeline dsl
   // handles into a small set of shared handles, so that arenas above (keyed by handle) also
@@ -679,12 +746,19 @@ struct VulkanContextImpl final {
   VkDescriptorSet dsBindless = VK_NULL_HANDLE;
   uint32_t currentMaxBindlessTextures = 8;
   uint32_t currentMaxBindlessSamplers = 8;
+=======
+>>>>>>> main
 
-  ldr::Pool<BindGroupBufferTag, BindGroupMetadataBuffers> bindGroupBuffersPool;
-  ldr::Pool<BindGroupTextureTag, BindGroupMetadataTextures> bindGroupTexturesPool;
-
-  SamplerHandle dummySampler = {};
-  TextureHandle dummyTexture = {};
+  // Returns the descriptor pools of all the arenas, which no longer destroy them
+  [[nodiscard]] std::vector<VkDescriptorPool> releasePools() {
+    std::vector<VkDescriptorPool> pools;
+    for (auto* arenas : {&arenaCombinedImageSamplers, &arenaBuffers, &arenaStorageImages}) {
+      for (auto& entry : *arenas) {
+        entry.second->releasePools(pools);
+      }
+    }
+    return pools;
+  }
 
   // NOLINTBEGIN(readability-identifier-naming)
   DescriptorPoolsArena<TexturesKey>& getOrCreateArena_CombinedImageSamplers(
@@ -706,17 +780,40 @@ struct VulkanContextImpl final {
     return *arenaCombinedImageSamplers[dsl].get();
   }
   // NOLINTBEGIN(readability-identifier-naming)
+<<<<<<< HEAD
   DescriptorPoolsArena<StorageImagesKey>& getOrCreateArena_StorageImages(const VulkanContext& ctx,
                                                                          VkDescriptorSetLayout dsl,
                                                                          uint32_t numBindings)
+=======
+  DescriptorPoolsArena& getOrCreateArena_StorageImages(const VulkanContext& ctx,
+                                                       VkDescriptorSetLayout dsl,
+                                                       uint32_t numStorageImages,
+                                                       uint32_t numInputAttachments)
+>>>>>>> main
   // NOLINTEND(readability-identifier-naming)
   {
     auto it = arenaStorageImages.find(dsl);
     if (it != arenaStorageImages.end()) {
       return *it->second;
     }
+<<<<<<< HEAD
     arenaStorageImages[dsl] = std::make_unique<DescriptorPoolsArena<StorageImagesKey>>(
         ctx, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsl, numBindings, "arenaStorageImages_");
+=======
+    if (numInputAttachments) {
+      arenaStorageImages[dsl] =
+          std::make_unique<DescriptorPoolsArena>(ctx,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                                                 dsl,
+                                                 numStorageImages,
+                                                 numInputAttachments,
+                                                 "arenaStorageImagesAndInputAttachments_");
+    } else {
+      arenaStorageImages[dsl] = std::make_unique<DescriptorPoolsArena>(
+          ctx, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsl, numStorageImages, "arenaStorageImages_");
+    }
+>>>>>>> main
     return *arenaStorageImages[dsl].get();
   }
   // NOLINTBEGIN(readability-identifier-naming)
@@ -744,6 +841,36 @@ struct VulkanContextImpl final {
         "arenaBuffers_");
     return *arenaBuffers[dsl].get();
   }
+};
+
+struct VulkanContextImpl final {
+  std::thread::id contextThread = std::this_thread::get_id();
+
+  // Vulkan Memory Allocator
+  VmaAllocator vma = VK_NULL_HANDLE;
+  // the arenas of all the command buffers that are not reusable
+  DescriptorPoolsArenas arenas;
+  // Cache of VkDescriptorSetLayout handles keyed by their descriptor bindings/flags. Since the
+  // engine only uses a handful of distinct binding layouts, this collapses per-pipeline dsl
+  // handles into a small set of shared handles, so that arenas above (keyed by handle) also
+  // become shared automatically. Owned by the context; entries live until the context is
+  // destroyed.
+  std::unordered_map<DescriptorSetLayoutCacheKey,
+                     VkDescriptorSetLayout,
+                     DescriptorSetLayoutCacheKeyHash>
+      dslCache;
+  std::unique_ptr<VulkanDescriptorSetLayout> dslBindless; // everything
+  std::unique_ptr<DescriptorBuffersArena> descriptorBuffersArena;
+  VkDescriptorPool dpBindless = VK_NULL_HANDLE;
+  VkDescriptorSet dsBindless = VK_NULL_HANDLE;
+  uint32_t currentMaxBindlessTextures = 8;
+  uint32_t currentMaxBindlessSamplers = 8;
+
+  ldr::Pool<BindGroupBufferTag, BindGroupMetadataBuffers> bindGroupBuffersPool;
+  ldr::Pool<BindGroupTextureTag, BindGroupMetadataTextures> bindGroupTexturesPool;
+
+  SamplerHandle dummySampler = {};
+  TextureHandle dummyTexture = {};
 };
 
 VulkanContext::VulkanContext(VulkanContextConfig config,
@@ -802,6 +929,10 @@ VulkanContext::VulkanContext(VulkanContextConfig config,
 #endif
 
   createInstance();
+
+  if (!loaderVersionSupported_) {
+    return;
+  }
 
   if (config_.headless) {
     IGL_DEBUG_ASSERT(features_.has_VK_EXT_headless_surface,
@@ -868,8 +999,8 @@ VulkanContext::~VulkanContext() {
   stagingDevice_.reset(nullptr);
 
   if (vkDevice_) {
-    for (VkRenderPass r : renderPasses_) {
-      vf_.vkDestroyRenderPass(vkDevice_, r, nullptr);
+    for (const RenderPassHandle& r : renderPasses_) {
+      vf_.vkDestroyRenderPass(vkDevice_, r.pass, nullptr);
     }
   }
 
@@ -880,9 +1011,9 @@ VulkanContext::~VulkanContext() {
 
 
 
-  pimpl_->arenaCombinedImageSamplers.clear();
-  pimpl_->arenaStorageImages.clear();
-  pimpl_->arenaBuffers.clear();
+  pimpl_->arenas.arenaCombinedImageSamplers.clear();
+  pimpl_->arenas.arenaStorageImages.clear();
+  pimpl_->arenas.arenaBuffers.clear();
 
   // Destroy all cached VkDescriptorSetLayout handles owned by the context.
   // VulkanDescriptorSetLayout instances only reference these handles through the cache and no
@@ -930,11 +1061,11 @@ VulkanContext::~VulkanContext() {
   if (vkDevice_) {
     vf_.vkDestroyDevice(vkDevice_, nullptr); // Device has to be destroyed prior to Instance
   }
-#if !IGL_PLATFORM_APPLE
+#if !IGL_PLATFORM_IOS
   if (vf_.vkDestroyDebugUtilsMessengerEXT) {
     vf_.vkDestroyDebugUtilsMessengerEXT(vkInstance_, vkDebugUtilsMessenger_, nullptr);
   }
-#endif // !IGL_PLATFORM_APPLE
+#endif // !IGL_PLATFORM_IOS
   if (vf_.vkDestroyInstance) {
     vf_.vkDestroyInstance(vkInstance_, nullptr);
   }
@@ -971,6 +1102,17 @@ void VulkanContext::createInstance() {
 
   IGL_DEBUG_ASSERT(vkInstance_ == VK_NULL_HANDLE, "createInstance() is not reentrant");
 
+  uint32_t instanceApiVersion = VK_API_VERSION_1_0;
+  if (vf_.vkEnumerateInstanceVersion) {
+    VK_ASSERT(vf_.vkEnumerateInstanceVersion(&instanceApiVersion));
+  }
+  const Result versionResult = checkVulkanApiVersion(instanceApiVersion);
+  loaderVersionSupported_ = versionResult.isOk();
+  if (!loaderVersionSupported_) {
+    IGL_LOG_ERROR("%s\n", versionResult.message.c_str());
+    return;
+  }
+
   // Enumerate all instance extensions
   features_.enumerate(vf_);
   // NOLINTBEGIN(readability-identifier-naming)
@@ -1001,7 +1143,6 @@ void VulkanContext::createInstance() {
 
   std::vector<const char*> layers;
   // @fb-only
-#if !IGL_PLATFORM_MACOSX
 #if IGL_PLATFORM_ANDROID
   if (!config_.enableValidationOnAndroid) {
     config_.enableValidation = false;
@@ -1021,12 +1162,6 @@ void VulkanContext::createInstance() {
       config_.enableValidation = false;
     }
   }
-#else
-  // No layer is ever requested here, so areValidationLayersEnabled() must report false rather than
-  // what the caller asked for. Must stay below enableCommonInstanceExtensions(), which reads the
-  // requested value to decide on VK_EXT_validation_features.
-  config_.enableValidation = false;
-#endif
   if (config_.enableGfxReconstruct) {
     layers.emplace_back(kGfxReconstructLayerName);
   }
@@ -1048,9 +1183,6 @@ void VulkanContext::createInstance() {
   // vkCmdSetDepthTestEnable(), etc.); if the app declares a lower apiVersion than those functions'
   // core version, the loader returns null for them from vkGetDeviceProcAddr() even on a 1.3+
   // device, causing a null-pointer crash at draw time.
-  uint32_t instanceApiVersion = VK_API_VERSION_1_2;
-  vf_.vkEnumerateInstanceVersion(&instanceApiVersion);
-
   const VkApplicationInfo appInfo = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = config_.applicationName,
@@ -1091,12 +1223,12 @@ void VulkanContext::createInstance() {
       features_.enable(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VulkanFeatures::ExtensionType::Instance);
   vulkan::functions::loadInstanceFunctions(*tableImpl_, vkInstance_, enableExtDebugUtils);
 
-#if !IGL_PLATFORM_APPLE
+#if !IGL_PLATFORM_IOS
   if (features_.enabled(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
     VK_ASSERT(ivkCreateDebugUtilsMessenger(
         &vf_, vkInstance_, &vulkanDebugCallback, this, &vkDebugUtilsMessenger_));
   }
-#endif // !IGL_PLATFORM_APPLE
+#endif // !IGL_PLATFORM_IOS
 
 #if IGL_LOGGING_ENABLED
   if (config_.enableExtraLogs) {
@@ -1166,6 +1298,8 @@ Result VulkanContext::queryDevices(const HWDeviceQueryDesc& desc,
   };
 
   const HWDeviceType desiredDeviceType = desc.hardwareType;
+  uint32_t highestSkippedVersion = 0;
+  bool skippedLegacyDevice = false;
 
   for (uint32_t i = 0; i < deviceCount; ++i) {
     VkPhysicalDevice physicalDevice = vkDevices[i];
@@ -1179,6 +1313,12 @@ Result VulkanContext::queryDevices(const HWDeviceQueryDesc& desc,
       continue;
     }
 
+    if (!checkVulkanApiVersion(deviceProperties.apiVersion).isOk()) {
+      highestSkippedVersion = std::max(highestSkippedVersion, deviceProperties.apiVersion);
+      skippedLegacyDevice = true;
+      continue;
+    }
+
     outDevices.emplace_back(reinterpret_cast<uintptr_t>(vkDevices[i]),
                             deviceType,
                             deviceProperties.vendorID,
@@ -1187,6 +1327,9 @@ Result VulkanContext::queryDevices(const HWDeviceQueryDesc& desc,
   }
 
   if (outDevices.empty()) {
+    if (skippedLegacyDevice) {
+      return checkVulkanApiVersion(highestSkippedVersion);
+    }
     return Result(Result::Code::Unsupported, "No Vulkan devices matching your criteria");
   }
 
@@ -1210,6 +1353,16 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
   vkPhysicalDevice_ =
       reinterpret_cast<VkPhysicalDevice>(desc.guid); // NOLINT(performance-no-int-to-ptr)
 
+  VkPhysicalDeviceProperties deviceProperties{};
+  vf_.vkGetPhysicalDeviceProperties(vkPhysicalDevice_, &deviceProperties);
+  const Result versionResult = checkVulkanApiVersion(deviceProperties.apiVersion);
+  if (!versionResult.isOk()) {
+    return versionResult;
+  }
+  if (!vf_.vkGetPhysicalDeviceFeatures2 || !vf_.vkGetPhysicalDeviceProperties2) {
+    return Result(Result::Code::Unsupported, "Vulkan 1.1 functions are not loaded");
+  }
+
   // Caches the memory types
   vf_.vkGetPhysicalDeviceMemoryProperties(vkPhysicalDevice_, &memoryProperties);
 
@@ -1221,9 +1374,17 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
 
   // Use the requested features passed to the function (if any) or use the default features
   if (requestedFeatures) {
+    constexpr auto instanceType = static_cast<size_t>(VulkanFeatures::ExtensionType::Instance);
+    auto instanceExtensions = std::move(features_.extensions_[instanceType]);
+    auto enabledInstanceExtensions = std::move(features_.enabledExtensions_[instanceType]);
     features_ = *requestedFeatures;
+    features_.extensions_[instanceType] = std::move(instanceExtensions);
+    features_.enabledExtensions_[instanceType] = std::move(enabledInstanceExtensions);
   }
 
+  features_.extensions_[static_cast<size_t>(VulkanFeatures::ExtensionType::Device)].clear();
+  features_.enabledExtensions_[static_cast<size_t>(VulkanFeatures::ExtensionType::Device)].clear();
+  features_.resetRequestedFeatures();
   features_.populateWithAvailablePhysicalDeviceFeatures(*this, vkPhysicalDevice_);
 
   // The query above fills the request structs with supported values, so resolve any mutually
@@ -1336,6 +1497,8 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
 
   deviceQueues_.graphicsQueueFamilyIndex = graphicsQueueDescriptor.familyIndex;
   deviceQueues_.computeQueueFamilyIndex = computeQueueDescriptor.familyIndex;
+  graphicsQueueTimestampValidBits_ =
+      queryTimestampValidBits(vf_, vkPhysicalDevice_, deviceQueues_.graphicsQueueFamilyIndex);
 
   queuePool.reserveQueue(graphicsQueueDescriptor);
   queuePool.reserveQueue(computeQueueDescriptor);
@@ -1343,6 +1506,9 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
   const auto qcis = queuePool.getQueueCreationInfos();
 
   auto deviceExtensions = features_.allEnabled(VulkanFeatures::ExtensionType::Device);
+
+  features_.enableRequestedFeatures(*this, vkPhysicalDevice_, apiVersion);
+  features_.resolveMutuallyExclusiveFeatures();
 
   VkDevice device = nullptr;
   VK_ASSERT_RETURN(ivkCreateDevice(&vf_,
@@ -1373,6 +1539,18 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
   if (features_.has_VK_KHR_buffer_device_address && !vf_.vkGetBufferDeviceAddressKHR) {
     return Result(Result::Code::InvalidOperation, "Cannot initialize VK_KHR_buffer_device_address");
   }
+
+#if !IGL_VULKAN_HAS_LEGACY_RENDERPASS
+  // Promote VK_KHR_create_renderpass2 extension functions to Vulkan 1.2 core function pointers
+  // when core is unavailable (e.g., devices that support Vulkan 1.1 + VK_KHR_create_renderpass2)
+  if (!tableImpl_->vkCreateRenderPass2) {
+    tableImpl_->vkCreateRenderPass2 = (PFN_vkCreateRenderPass2)tableImpl_->vkCreateRenderPass2KHR;
+    tableImpl_->vkCmdBeginRenderPass2 =
+        (PFN_vkCmdBeginRenderPass2)tableImpl_->vkCmdBeginRenderPass2KHR;
+    tableImpl_->vkCmdEndRenderPass2 = (PFN_vkCmdEndRenderPass2)tableImpl_->vkCmdEndRenderPass2KHR;
+    tableImpl_->vkCmdNextSubpass2 = (PFN_vkCmdNextSubpass2)tableImpl_->vkCmdNextSubpass2KHR;
+  }
+#endif // !IGL_VULKAN_HAS_LEGACY_RENDERPASS
 
   vf_.vkGetDeviceQueue(
       device, deviceQueues_.graphicsQueueFamilyIndex, 0, &deviceQueues_.graphicsQueue);
@@ -1412,9 +1590,17 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
                                                          device,
                                                          deviceQueues_.graphicsQueueFamilyIndex,
                                                          config_.exportableFences,
-                                                         features_.has_VK_KHR_timeline_semaphore &&
-                                                             features_.has_VK_KHR_synchronization2,
-                                                         "VulkanContext::immediate_");
+                                                         features_.has_VK_KHR_timeline_semaphore,
+                                                         features_.has_VK_KHR_synchronization2,
+                                                         "VulkanContext::immediate_",
+                                                         config_.chainSubmitsWithSemaphores);
+  if (!immediate_->valid()) {
+    const VkResult poolResult = immediate_->initResult();
+    immediate_.reset();
+    return Result(Result::Code::RuntimeError,
+                  IGL_FORMAT("Cannot create the command buffer pool (VkResult {})",
+                             static_cast<int>(poolResult)));
+  }
   IGL_DEBUG_ASSERT(config_.maxResourceCount > 0,
                    "Max resource count needs to be greater than zero");
   syncSubmitHandles.resize(config_.maxResourceCount);
@@ -1454,6 +1640,13 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
   // The staging device will use VMA to allocate a buffer, so this needs
   // to happen after VMA has been initialized.
   stagingDevice_ = std::make_unique<VulkanStagingDevice>(*this);
+  if (!stagingDevice_->immediate->valid()) {
+    const VkResult poolResult = stagingDevice_->immediate->initResult();
+    stagingDevice_.reset();
+    return Result(Result::Code::RuntimeError,
+                  IGL_FORMAT("Cannot create the staging command buffer pool (VkResult {})",
+                             static_cast<int>(poolResult)));
+  }
 
   // Unextended Vulkan 1.1 does not allow sparse (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT)
   // bindings. Our descriptor set layout emulates OpenGL binding slots but we cannot put
@@ -1468,28 +1661,38 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                      nullptr,
                                      "Buffer: dummy storage");
+  if (dummyUniformBuffer_ == nullptr || dummyStorageBuffer_ == nullptr) {
+    // Nothing has used the one that exists.
+    if (dummyUniformBuffer_ != nullptr) {
+      dummyUniformBuffer_->discardNeverSubmitted();
+    }
+    if (dummyStorageBuffer_ != nullptr) {
+      dummyStorageBuffer_->discardNeverSubmitted();
+    }
+    return Result(Result::Code::RuntimeError, "Cannot create the dummy uniform/storage buffers");
+  }
 
-  // default texture
+  // default texture, also bound in place of an unbound input attachment
   {
     const VkFormat dummyTextureFormat = VK_FORMAT_R8G8B8A8_UNORM;
     Result result;
     auto image = createImage(VK_IMAGE_TYPE_2D,
-                             VkExtent3D{1, 1, 1},
+                             VkExtent3D{.width = 1, .height = 1, .depth = 1},
                              dummyTextureFormat,
                              1,
                              1,
                              VK_IMAGE_TILING_OPTIMAL,
                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_STORAGE_BIT,
+                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                              0,
                              VK_SAMPLE_COUNT_1_BIT,
                              &result,
                              "Image: dummy 1x1");
-    if (!IGL_DEBUG_VERIFY(result.isOk())) {
+    if (!result.isOk()) {
       return result; // NOLINT(clang-diagnostic-nrvo)
     }
-    if (!IGL_DEBUG_VERIFY(image.valid())) {
+    if (!image.valid()) {
       return Result(Result::Code::InvalidOperation, "Cannot create VulkanImage");
     }
     auto imageView = image.createImageView(VK_IMAGE_VIEW_TYPE_2D,
@@ -1500,7 +1703,8 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
                                            0,
                                            1,
                                            "Image View: dummy 1x1");
-    if (!IGL_DEBUG_VERIFY(imageView.valid())) {
+    if (!imageView.valid()) {
+      image.discardNeverSubmitted(); // nothing has used the dummy image
       return Result(Result::Code::InvalidOperation, "Cannot create VulkanImageView");
     }
     pimpl_->dummyTexture =
@@ -1510,18 +1714,23 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
 
     const VkImageAspectFlags imageAspectFlags =
         (*textures_.get(pimpl_->dummyTexture))->imageView_.getVkImageAspectFlags();
-    stagingDevice_->imageData(
-        (*textures_.get(pimpl_->dummyTexture))->image,
-        TextureType::TwoD,
-        TextureRangeDesc::new2D(0, 0, 1, 1),
-        TextureFormatProperties::fromTextureFormat(TextureFormat::RGBA_UNorm8),
-        0,
-        imageAspectFlags,
-        &pixel);
+    if (!stagingDevice_->imageData(
+            (*textures_.get(pimpl_->dummyTexture))->image,
+            TextureType::TwoD,
+            TextureRangeDesc::new2D(0, 0, 1, 1),
+            TextureFormatProperties::fromTextureFormat(TextureFormat::RGBA_UNorm8),
+            0,
+            imageAspectFlags,
+            &pixel)) {
+      return Result(Result::Code::RuntimeError, "Cannot upload the dummy texture");
+    }
   }
 
   if (features_.has_VK_EXT_descriptor_buffer) {
     pimpl_->descriptorBuffersArena = std::make_unique<DescriptorBuffersArena>(*this);
+    if (!pimpl_->descriptorBuffersArena->valid()) {
+      return Result(Result::Code::RuntimeError, "Cannot create the first descriptor buffer");
+    }
   }
 
   // default sampler
@@ -1816,6 +2025,10 @@ Result VulkanContext::initSwapchain(uint32_t width, uint32_t height) {
   }
 
   swapchain_ = std::make_shared<VulkanSwapchain>(*this, width, height);
+  if (!swapchain_->valid()) {
+    swapchain_.reset();
+    return Result(Result::Code::RuntimeError, "Cannot create the swapchain image views");
+  }
 
   if (features_.has_VK_KHR_timeline_semaphore && features_.has_VK_KHR_synchronization2) {
     timelineSemaphore_ = std::make_unique<VulkanSemaphore>(
@@ -1845,7 +2058,7 @@ Result VulkanContext::present() const {
   }
 
 #if USE_DEFAULT_SWAPCHAIN
-  return swapchain_->present(immediate_->acquireLastSubmitSemaphore());
+  return swapchain_->present(immediate_->getPresentSemaphore());
 #else
   return swapchain_->present();
 #endif
@@ -1875,9 +2088,14 @@ std::unique_ptr<VulkanBuffer> VulkanContext::createBuffer(VkDeviceSize bufferSiz
   ENSURE_BUFFER_SIZE(VK_BUFFER_USAGE_FLAG_BITS_MAX_ENUM, limits.maxStorageBufferRange);
 #undef ENSURE_BUFFER_SIZE
 
+  auto buffer =
+      std::make_unique<VulkanBuffer>(*this, vkDevice_, bufferSize, usageFlags, memFlags, debugName);
+  if (!buffer->valid()) {
+    Result::setResult(outResult, getResultFromVkResult(buffer->initResult()));
+    return nullptr;
+  }
   Result::setOk(outResult);
-  return std::make_unique<VulkanBuffer>(
-      *this, vkDevice_, bufferSize, usageFlags, memFlags, debugName);
+  return buffer;
 }
 
 VulkanImage VulkanContext::createImage(VkImageType imageType,
@@ -1900,6 +2118,7 @@ VulkanImage VulkanContext::createImage(VkImageType imageType,
     return VulkanImage();
   }
 
+<<<<<<< HEAD
   return {*this,
           extent,
           imageType,
@@ -1914,6 +2133,26 @@ VulkanImage VulkanContext::createImage(VkImageType imageType,
           debugName,
           false,
           compress};
+=======
+  VulkanImage image{*this,
+                    extent,
+                    imageType,
+                    format,
+                    mipLevels,
+                    arrayLayers,
+                    tiling,
+                    usageFlags,
+                    memFlags,
+                    flags,
+                    samples,
+                    debugName};
+  if (!image.valid()) {
+    Result::setResult(outResult, getResultFromVkResult(image.initResult()));
+    return VulkanImage();
+  }
+  Result::setOk(outResult);
+  return image;
+>>>>>>> main
 }
 
 #if defined(IGL_ANDROID_HWBUFFER_SUPPORTED)
@@ -1935,19 +2174,25 @@ std::unique_ptr<VulkanImage> VulkanContext::createImageFromAndroidHardwareBuffer
           imageType, samples, extent, getVkPhysicalDeviceProperties().limits, outResult)) {
     return nullptr;
   }
-  return std::make_unique<VulkanImage>(*this,
-                                       androidHardwareBuffer,
-                                       memoryAllocationSize,
-                                       extent,
-                                       imageType,
-                                       format,
-                                       mipLevels,
-                                       arrayLayers,
-                                       tiling,
-                                       usageFlags,
-                                       flags,
-                                       samples,
-                                       debugName);
+  auto image = std::make_unique<VulkanImage>(*this,
+                                             androidHardwareBuffer,
+                                             memoryAllocationSize,
+                                             extent,
+                                             imageType,
+                                             format,
+                                             mipLevels,
+                                             arrayLayers,
+                                             tiling,
+                                             usageFlags,
+                                             flags,
+                                             samples,
+                                             debugName);
+  if (!image->valid()) {
+    Result::setResult(outResult, getResultFromVkResult(image->initResult()));
+    return nullptr;
+  }
+  Result::setOk(outResult);
+  return image;
 }
 #endif // defined(IGL_ANDROID_HWBUFFER_SUPPORTED)
 
@@ -1970,32 +2215,40 @@ std::unique_ptr<VulkanImage> VulkanContext::createImageFromFileDescriptor(
     return nullptr;
   }
 
-  return std::make_unique<VulkanImage>(*this,
-                                       fileDescriptor,
-                                       memoryAllocationSize,
-                                       extent,
-                                       imageType,
-                                       format,
-                                       mipLevels,
-                                       arrayLayers,
-                                       tiling,
-                                       usageFlags,
-                                       flags,
-                                       samples,
-                                       debugName);
+  auto image = std::make_unique<VulkanImage>(*this,
+                                             fileDescriptor,
+                                             memoryAllocationSize,
+                                             extent,
+                                             imageType,
+                                             format,
+                                             mipLevels,
+                                             arrayLayers,
+                                             tiling,
+                                             usageFlags,
+                                             flags,
+                                             samples,
+                                             debugName);
+  if (!image->valid()) {
+    Result::setResult(outResult, getResultFromVkResult(image->initResult()));
+    return nullptr;
+  }
+  Result::setOk(outResult);
+  return image;
 }
 
 void VulkanContext::pruneTextures() {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DESTROY);
 
   // here we remove deleted textures - everything which has only 1 reference is owned by this
-  // context and can be released safely
-
-  // textures
-  {
+  // context and can be released safely. Releasing a texture view can leave its base texture with
+  // only this context's reference, so repeat until nothing more is released.
+  bool released = true;
+  while (released) {
+    released = false;
     for (uint32_t i = 1; i < static_cast<uint32_t>(textures_.objects_.size()); i++) {
       if (textures_.objects_[i] && textures_.objects_[i].use_count() == 1) {
         textures_.destroy(textures_.getHandle(i));
+        released = true;
       }
     }
   }
@@ -2159,6 +2412,16 @@ std::shared_ptr<VulkanTexture> VulkanContext::createTexture(
     [[maybe_unused]] const char* IGL_NULLABLE debugName) const {
   IGL_PROFILER_FUNCTION();
 
+  if (!image.valid() || !imageView.valid()) {
+    IGL_LOG_ERROR("VulkanContext::createTexture(): refused, the %s is invalid (VkResult %d)\n",
+                  !image.valid() ? "image" : "image view",
+                  static_cast<int>(!image.valid() ? image.initResult() : imageView.initResult()));
+    // The valid part was created for this texture only: nothing can have used it.
+    imageView.destroyNeverSubmitted();
+    image.discardNeverSubmitted();
+    return nullptr;
+  }
+
   const TextureHandle handle =
       textures_.create(std::make_shared<VulkanTexture>(std::move(image), std::move(imageView)));
 
@@ -2293,7 +2556,7 @@ VkFormat VulkanContext::getClosestDepthStencilFormat(TextureFormat desiredFormat
 }
 
 VulkanContext::RenderPassHandle VulkanContext::getRenderPass(uint8_t index) const {
-  return RenderPassHandle{.pass = renderPasses_[index], .index = index};
+  return renderPasses_[index];
 }
 
 VulkanContext::RenderPassHandle VulkanContext::findRenderPass(
@@ -2303,22 +2566,54 @@ VulkanContext::RenderPassHandle VulkanContext::findRenderPass(
   auto it = renderPassesHash_.find(builder);
 
   if (it != renderPassesHash_.end()) {
-    return RenderPassHandle{.pass = renderPasses_[it->second], .index = it->second};
+    return renderPasses_[it->second];
+  }
+
+  VulkanRenderPassBuilder compatibilityKey = builder.compatibilityKey();
+  const auto compatIt = renderPassCompatHash_.find(compatibilityKey);
+  const bool isNewCompatibilityClass = compatIt == renderPassCompatHash_.end();
+
+  // both indices have to fit into 8 bits
+  constexpr size_t kMaxIndex = std::numeric_limits<uint8_t>::max();
+  const size_t index = renderPasses_.size();
+  const size_t compatIndex = isNewCompatibilityClass ? renderPassCompatHash_.size()
+                                                     : compatIt->second;
+  // failures are not cached, so they would be logged for every render pass that is encoded
+  if (index > kMaxIndex || compatIndex > kMaxIndex) {
+    IGL_LOG_ERROR_ONCE(
+        "Cannot create a Vulkan render pass: there are already %zu render passes and %zu "
+        "classes of compatible render passes\n",
+        renderPasses_.size(),
+        renderPassCompatHash_.size());
+    return {};
   }
 
   VkRenderPass pass = VK_NULL_HANDLE;
-  builder.build(vf_, vkDevice_, &pass);
+  const VkResult result = builder.build(vf_, vkDevice_, &pass);
+  if (result != VK_SUCCESS || pass == VK_NULL_HANDLE) {
+    IGL_LOG_ERROR_ONCE("Failed to create a Vulkan render pass: %d\n", static_cast<int>(result));
+    if (pass != VK_NULL_HANDLE) {
+      vf_.vkDestroyRenderPass(vkDevice_, pass, nullptr);
+    }
+    return {};
+  }
 
-  const size_t index = renderPasses_.size();
+  const RenderPassHandle handle = {
+      .pass = pass,
+      .index = static_cast<uint8_t>(index),
+      .compatIndex = static_cast<uint8_t>(compatIndex),
+      .numSubpasses = static_cast<uint8_t>(builder.getNumSubpasses()),
+  };
 
-  IGL_DEBUG_ASSERT(index <= 255);
-
-  renderPassesHash_[builder] = static_cast<uint8_t>(index);
+  renderPassesHash_[builder] = handle.index;
+  if (isNewCompatibilityClass) {
+    renderPassCompatHash_[std::move(compatibilityKey)] = handle.compatIndex;
+  }
   // @fb-only
   // @lint-ignore CLANGTIDY
-  renderPasses_.push_back(pass);
+  renderPasses_.push_back(handle);
 
-  return RenderPassHandle{.pass = pass, .index = static_cast<uint8_t>(index)};
+  return handle;
 }
 
 std::vector<uint8_t> VulkanContext::getPipelineCacheData() const {
@@ -2342,13 +2637,20 @@ void VulkanContext::updateBindingsTextures(VkCommandBuffer IGL_NONNULL cmdBuf,
                                            VkPipelineLayout layout,
                                            VkPipelineBindPoint bindPoint,
                                            VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+                                           DescriptorPoolsArenas* IGL_NULLABLE arenas,
                                            const BindingsTextures& data,
                                            const VulkanDescriptorSetLayout& dsl,
                                            const util::SpvModuleInfo& info) const {
   IGL_PROFILER_FUNCTION();
 
+<<<<<<< HEAD
   auto& arena = pimpl_->getOrCreateArena_CombinedImageSamplers(
       *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
+=======
+  DescriptorPoolsArena& arena =
+      getDescriptorPoolsArenas(arenas).getOrCreateArena_CombinedImageSamplers(
+          *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
+>>>>>>> main
 
   VkDescriptorSet dset = arena.getNextDescriptorSet(*immediate_, nextSubmitHandle);
 
@@ -2407,13 +2709,22 @@ void VulkanContext::updateBindingsStorageImages(
     VkPipelineLayout layout,
     VkPipelineBindPoint bindPoint,
     VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+    DescriptorPoolsArenas* IGL_NULLABLE arenas,
     const BindingsStorageImages& data,
     const VulkanDescriptorSetLayout& dsl,
     const util::SpvModuleInfo& info) const {
   IGL_PROFILER_FUNCTION();
 
+<<<<<<< HEAD
   auto& arena = pimpl_->getOrCreateArena_StorageImages(
       *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
+=======
+  DescriptorPoolsArena& arena = getDescriptorPoolsArenas(arenas).getOrCreateArena_StorageImages(
+      *this,
+      dsl.getVkDescriptorSetLayout(),
+      static_cast<uint32_t>(info.images.size()),
+      static_cast<uint32_t>(info.inputAttachments.size()));
+>>>>>>> main
 
   VkDescriptorSet dset = arena.getNextDescriptorSet(*immediate_, nextSubmitHandle);
 
@@ -2422,7 +2733,11 @@ void VulkanContext::updateBindingsStorageImages(
   uint32_t numStorageImages = 0;
 
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-  VkWriteDescriptorSet writes[IGL_STORAGE_IMAGES_MAX]; // uninitialized
+  VkDescriptorImageInfo infoInputAttachments[IGL_COLOR_ATTACHMENTS_MAX]; // uninitialized
+  uint32_t numInputAttachments = 0;
+
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  VkWriteDescriptorSet writes[IGL_STORAGE_IMAGES_MAX + IGL_COLOR_ATTACHMENTS_MAX]; // uninitialized
   uint32_t numWrites = 0;
 
   // make sure the guard value is always there
@@ -2445,6 +2760,33 @@ void VulkanContext::updateBindingsStorageImages(
     };
   }
 
+  for (const util::InputAttachmentDescription& d : info.inputAttachments) {
+    IGL_DEBUG_ASSERT(d.descriptorSet == kBindPoint_StorageImages);
+    const uint32_t index = d.inputAttachmentIndex;
+    if (index >= IGL_ARRAY_NUM_ELEMENTS(data.inputAttachments) ||
+        numInputAttachments >= IGL_ARRAY_NUM_ELEMENTS(infoInputAttachments)) {
+      IGL_LOG_ERROR_ONCE("updateBindingsStorageImages: cannot bind input attachment %u\n", index);
+      continue;
+    }
+    VkImageView imageView = data.inputAttachments[index];
+    if (!imageView) {
+      IGL_LOG_ERROR_ONCE("Input attachment %u has no image view bound; using a dummy image view\n",
+                         index);
+      imageView = dummyImageView;
+    }
+    writes[numWrites++] =
+        ivkGetWriteDescriptorSetImageInfo(dset,
+                                          d.bindingLocation,
+                                          VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                                          1,
+                                          &infoInputAttachments[numInputAttachments]);
+    infoInputAttachments[numInputAttachments++] = VkDescriptorImageInfo{
+        .sampler = VK_NULL_HANDLE,
+        .imageView = imageView,
+        .imageLayout = kInputAttachmentImageLayout,
+    };
+  }
+
   if (numWrites) {
     IGL_PROFILER_ZONE("vkUpdateDescriptorSets()", IGL_PROFILER_COLOR_UPDATE);
     vf_.vkUpdateDescriptorSets(vkDevice_, numWrites, writes, 0, nullptr);
@@ -2458,6 +2800,7 @@ void VulkanContext::updateBindingsStorageImages(
   }
 }
 
+<<<<<<< HEAD
 void VulkanContext::updateBindingsBuffers(
     VkCommandBuffer IGL_NONNULL cmdBuf,
     VkPipelineLayout layout,
@@ -2467,14 +2810,29 @@ void VulkanContext::updateBindingsBuffers(
     BindingsBuffers& data,
     const VulkanDescriptorSetLayout& dsl,
     const std::vector<util::BufferDescription>& info) const {
+=======
+void VulkanContext::updateBindingsBuffers(VkCommandBuffer IGL_NONNULL cmdBuf,
+                                          VkPipelineLayout layout,
+                                          VkPipelineBindPoint bindPoint,
+                                          VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
+                                          DescriptorPoolsArenas* IGL_NULLABLE arenas,
+                                          BindingsBuffers& data,
+                                          const VulkanDescriptorSetLayout& dsl,
+                                          const util::SpvModuleInfo& info) const {
+>>>>>>> main
   IGL_PROFILER_FUNCTION();
   if (info.empty()) {
     return;
   }
 
+<<<<<<< HEAD
   auto expectBufferCount = std::count_if(info.begin(), info.end(),[descriptorSet](const util::BufferDescription& buffer){
       return buffer.descriptorSet == descriptorSet;
   });
+=======
+  DescriptorPoolsArena& arena = getDescriptorPoolsArenas(arenas).getOrCreateArena_Buffers(
+      *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
+>>>>>>> main
 
   if (!expectBufferCount) return;
 
@@ -2514,7 +2872,7 @@ void VulkanContext::updateBindingsBuffers(
   }
 }
 
-void VulkanContext::updateBindingsTexturesByDescriptorBuffer(
+bool VulkanContext::updateBindingsTexturesByDescriptorBuffer(
     VkCommandBuffer IGL_NONNULL cmdBuf,
     VkPipelineLayout layout,
     VkPipelineBindPoint bindPoint,
@@ -2523,7 +2881,7 @@ void VulkanContext::updateBindingsTexturesByDescriptorBuffer(
     const VulkanDescriptorSetLayout& dsl,
     const util::SpvModuleInfo& info) const {
   if (info.textures.empty()) {
-    return;
+    return true;
   }
 
   // make sure the guard value is always there
@@ -2541,8 +2899,13 @@ void VulkanContext::updateBindingsTexturesByDescriptorBuffer(
   auto alignment = vkPhysicalDeviceDescriptorBufferProperties_.descriptorBufferOffsetAlignment;
   auto layoutSize = dsl.layoutSize;
 
-  auto& descriptorBuffer = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
+  DescriptorBuffer* const descriptorBufferPtr = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
       layoutSize, alignment, *immediate_, nextSubmitHandle);
+  if (descriptorBufferPtr == nullptr) {
+    IGL_LOG_ERROR_ONCE("No descriptor buffer is available: the bindings are not updated\n");
+    return false;
+  }
+  DescriptorBuffer& descriptorBuffer = *descriptorBufferPtr;
 
   void* mappedPtr = descriptorBuffer.buffer->getMappedPtr();
   auto originOffset = descriptorBuffer.offset;
@@ -2596,9 +2959,11 @@ void VulkanContext::updateBindingsTexturesByDescriptorBuffer(
   VkDeviceSize offsets = originOffset;
   vf_.vkCmdSetDescriptorBufferOffsetsEXT(
       cmdBuf, bindPoint, layout, kBindPoint_CombinedImageSamplers, 1, &bufferIndex, &offsets);
+
+  return true;
 }
 
-void VulkanContext::updateBindingsStorageImagesByDescriptorBuffer(
+bool VulkanContext::updateBindingsStorageImagesByDescriptorBuffer(
     VkCommandBuffer IGL_NONNULL cmdBuf,
     VkPipelineLayout layout,
     VkPipelineBindPoint bindPoint,
@@ -2606,8 +2971,11 @@ void VulkanContext::updateBindingsStorageImagesByDescriptorBuffer(
     const BindingsStorageImages& data,
     const VulkanDescriptorSetLayout& dsl,
     const util::SpvModuleInfo& info) const {
+  IGL_DEBUG_ASSERT(info.inputAttachments.empty(),
+                   "Input attachments are not supported with VK_EXT_descriptor_buffer, "
+                   "Device::createRenderPipeline() rejects such pipelines");
   if (info.images.empty()) {
-    return;
+    return true;
   }
 
   // make sure the guard value is always there
@@ -2620,8 +2988,13 @@ void VulkanContext::updateBindingsStorageImagesByDescriptorBuffer(
   auto alignment = vkPhysicalDeviceDescriptorBufferProperties_.descriptorBufferOffsetAlignment;
   auto layoutSize = dsl.layoutSize;
 
-  auto& descriptorBuffer = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
+  DescriptorBuffer* const descriptorBufferPtr = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
       layoutSize, alignment, *immediate_, nextSubmitHandle);
+  if (descriptorBufferPtr == nullptr) {
+    IGL_LOG_ERROR_ONCE("No descriptor buffer is available: the bindings are not updated\n");
+    return false;
+  }
+  DescriptorBuffer& descriptorBuffer = *descriptorBufferPtr;
 
   void* mappedPtr = descriptorBuffer.buffer->getMappedPtr();
   auto originOffset = descriptorBuffer.offset;
@@ -2671,9 +3044,11 @@ void VulkanContext::updateBindingsStorageImagesByDescriptorBuffer(
   VkDeviceSize offsets = originOffset;
   vf_.vkCmdSetDescriptorBufferOffsetsEXT(
       cmdBuf, bindPoint, layout, kBindPoint_StorageImages, 1, &bufferIndex, &offsets);
+
+  return true;
 }
 
-void VulkanContext::updateBindingsBuffersByDescriptorBuffer(
+bool VulkanContext::updateBindingsBuffersByDescriptorBuffer(
     VkCommandBuffer IGL_NONNULL cmdBuf,
     VkPipelineLayout layout,
     VkPipelineBindPoint bindPoint,
@@ -2683,8 +3058,13 @@ void VulkanContext::updateBindingsBuffersByDescriptorBuffer(
     const VulkanDescriptorSetLayout& dsl,
     const std::vector<util::BufferDescription>& info) {
   IGL_PROFILER_FUNCTION();
+<<<<<<< HEAD
   if (info.empty()) {
     return;
+=======
+  if (info.buffers.empty()) {
+    return true;
+>>>>>>> main
   }
 
   auto expectBufferCount = std::count_if(info.begin(), info.end(),[descriptorSet](const util::BufferDescription& buffer){
@@ -2700,8 +3080,13 @@ void VulkanContext::updateBindingsBuffersByDescriptorBuffer(
   auto alignment = vkPhysicalDeviceDescriptorBufferProperties_.descriptorBufferOffsetAlignment;
   auto layoutSize = dsl.layoutSize;
 
-  auto& descriptorBuffer = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
+  DescriptorBuffer* const descriptorBufferPtr = pimpl_->descriptorBuffersArena->getDescriptorBuffer(
       layoutSize, alignment, *immediate_, nextSubmitHandle);
+  if (descriptorBufferPtr == nullptr) {
+    IGL_LOG_ERROR_ONCE("No descriptor buffer is available: the bindings are not updated\n");
+    return false;
+  }
+  DescriptorBuffer& descriptorBuffer = *descriptorBufferPtr;
 
   void* mappedPtr = descriptorBuffer.buffer->getMappedPtr();
   auto originOffset = descriptorBuffer.offset;
@@ -2752,7 +3137,81 @@ void VulkanContext::updateBindingsBuffersByDescriptorBuffer(
   uint32_t bufferIndex = 0;
   VkDeviceSize offsets = originOffset;
   vf_.vkCmdSetDescriptorBufferOffsetsEXT(
+<<<<<<< HEAD
       cmdBuf, bindPoint, layout, descriptorSet, 1, &bufferIndex, &offsets);
+=======
+      cmdBuf, bindPoint, layout, kBindPoint_Buffers, 1, &bufferIndex, &offsets);
+
+  return true;
+}
+
+std::shared_ptr<DescriptorPoolsArenas> VulkanContext::createDescriptorPoolsArenas() const {
+  return std::make_shared<DescriptorPoolsArenas>();
+}
+
+DescriptorPoolsArenas& VulkanContext::getDescriptorPoolsArenas(
+    DescriptorPoolsArenas* IGL_NULLABLE arenas) const {
+  if (arenas != nullptr) {
+    return *arenas;
+  }
+  return pimpl_->arenas;
+}
+
+void VulkanContext::destroyRecordings(
+    VkCommandPool commandPool,
+    const std::vector<std::shared_ptr<DescriptorPoolsArenas>>& arenas,
+    SubmitHandle lastSubmission) const {
+  IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_DESTROY);
+
+  std::vector<VkDescriptorPool> pools;
+  for (const std::shared_ptr<DescriptorPoolsArenas>& slotArenas : arenas) {
+    if (slotArenas) {
+      std::vector<VkDescriptorPool> slotPools = slotArenas->releasePools();
+      pools.insert(pools.end(), slotPools.begin(), slotPools.end());
+    }
+  }
+  // freeing the command pool frees the command buffers of the recordings
+  std::packaged_task<void()> destroy(
+      [vf = &vf_, device = getVkDevice(), commandPool, pools = std::move(pools)]() {
+        if (commandPool != VK_NULL_HANDLE) {
+          vf->vkDestroyCommandPool(device, commandPool, nullptr);
+        }
+        for (VkDescriptorPool pool : pools) {
+          vf->vkDestroyDescriptorPool(device, pool, nullptr);
+        }
+      });
+  if (immediate_->isReady(lastSubmission)) {
+    destroy();
+  } else {
+    deferredTask(std::move(destroy), lastSubmission);
+  }
+}
+
+void VulkanContext::journalImageLayout(VkCommandBuffer cmdBuf, const VulkanImage& image) const {
+  for (ImageLayoutJournal* journal : imageLayoutJournals_) {
+    const auto layout = std::find_if(
+        journal->layouts.begin(),
+        journal->layouts.end(),
+        [&image](const ImageLayoutJournal::Layout& entry) { return entry.image == &image; });
+    if (journal->cmdBuf == cmdBuf) {
+      if (layout == journal->layouts.end()) {
+        journal->layouts.push_back({.image = &image, .layout = image.imageLayout_});
+      } else if (layout->isChangedElsewhere) {
+        // the recording changes the layout that the change elsewhere left
+        *layout = {.image = &image, .layout = image.imageLayout_};
+      }
+    } else if (layout != journal->layouts.end()) {
+      layout->isChangedElsewhere = true;
+    }
+  }
+}
+
+bool VulkanContext::isRecordingSlot(VkCommandBuffer cmdBuf) const {
+  return std::any_of(
+      imageLayoutJournals_.begin(),
+      imageLayoutJournals_.end(),
+      [cmdBuf](const ImageLayoutJournal* journal) { return journal->cmdBuf == cmdBuf; });
+>>>>>>> main
 }
 
 void VulkanContext::deferredTask(std::packaged_task<void()>&& task, SubmitHandle handle) const {
@@ -2813,25 +3272,28 @@ VkFence VulkanContext::getVkFenceFromSubmitHandle(igl::SubmitHandle handle) cons
 }
 
 // @fb-only
-int VulkanContext::getFenceFdFromSubmitHandle(igl::SubmitHandle handle) const noexcept {
-  int fenceFd = -1;
-#if defined(IGL_PLATFORM_ANDROID) && defined(VK_KHR_external_fence_fd)
+int VulkanContext::getFenceFdFromSubmitHandle(igl::SubmitHandle handle,
+                                              Result* IGL_NULLABLE outResult) const noexcept {
+  IGL_PROFILER_FUNCTION();
+
   if (handle == 0) {
-    IGL_LOG_ERROR("Invalid submit handle passed to getFenceFDFromSubmitHandle");
+    IGL_LOG_ERROR("Invalid submit handle passed to getFenceFdFromSubmitHandle");
+    Result::setResult(outResult, Result::Code::ArgumentInvalid, "Invalid submit handle");
     return -1;
   }
-
-  // Although the extension is present at compile time, software/emulated Vulkan
-  // ICDs (e.g. SwiftShader) may not implement VK_KHR_external_fence_fd at
-  // runtime, leaving vkGetFenceFdKHR() null. Return the no-fence sentinel (-1)
-  // rather than dereferencing a null function pointer.
+#if defined(VK_KHR_external_fence_fd)
+  // Software Vulkan drivers, such as SwiftShader, may not implement VK_KHR_external_fence_fd.
   if (!vf_.vkGetFenceFdKHR) {
-    IGL_LOG_ERROR_ONCE("VK_KHR_external_fence_fd not loaded; vkGetFenceFdKHR is null\n");
+    Result::setResult(outResult, Result::Code::Unsupported, "vkGetFenceFdKHR() is not loaded");
     return -1;
   }
 
   const VkFence vkFence = getVkFenceFromSubmitHandle(handle);
-  IGL_DEBUG_ASSERT(vkFence != VK_NULL_HANDLE);
+  if (vkFence == VK_NULL_HANDLE) {
+    Result::setResult(
+        outResult, Result::Code::ArgumentInvalid, "The submission of the handle was recycled");
+    return -1;
+  }
 
   const VkFenceGetFdInfoKHR getFdInfo = {
       .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
@@ -2839,13 +3301,23 @@ int VulkanContext::getFenceFdFromSubmitHandle(igl::SubmitHandle handle) const no
       .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
   };
 
+  int fenceFd = -1;
   const VkResult result = vf_.vkGetFenceFdKHR(vkDevice_, &getFdInfo, &fenceFd);
   if (result != VK_SUCCESS) {
-    IGL_LOG_ERROR("Unable to get fence fd from submit handle: %lu", handle);
+    IGL_LOG_ERROR("Unable to get fence fd from submit handle %llu: %s\n",
+                  static_cast<unsigned long long>(handle),
+                  ivkGetVulkanResultString(result));
+    // The contents of `fenceFd` are undefined after a failure.
+    fenceFd = -1;
   }
   immediate_->storeFDInSubmitHandle(VulkanImmediateCommands::SubmitHandle(handle), fenceFd);
-#endif // defined(IGL_PLATFORM_ANDROID)
+  setResultFrom(outResult, result);
   return fenceFd;
+#else
+  Result::setResult(
+      outResult, Result::Code::Unsupported, "VK_KHR_external_fence_fd is unavailable");
+  return -1;
+#endif // defined(VK_KHR_external_fence_fd)
 }
 
 VkDescriptorSetLayout VulkanContext::getBindlessVkDescriptorSetLayout() const {
@@ -2902,10 +3374,10 @@ VkSamplerYcbcrConversionInfo VulkanContext::getOrCreateYcbcrConversionInfo(VkFor
       .ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
       .components =
           {
-              VK_COMPONENT_SWIZZLE_IDENTITY,
-              VK_COMPONENT_SWIZZLE_IDENTITY,
-              VK_COMPONENT_SWIZZLE_IDENTITY,
-              VK_COMPONENT_SWIZZLE_IDENTITY,
+              .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+              .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+              .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+              .a = VK_COMPONENT_SWIZZLE_IDENTITY,
           },
       .xChromaOffset = midpoint ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN,
       .yChromaOffset = midpoint ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN,
@@ -3083,7 +3555,7 @@ BindGroupTextureHandle VulkanContext::createBindGroup(const BindGroupTextureDesc
   // ternary guard, so these are false positives.
   // NOLINTBEGIN(facebook-hte-NullableDereference)
   const uint32_t usageMaskPipeline =
-      compatiblePipeline ? static_cast<const igl::vulkan::RenderPipelineState&>(*compatiblePipeline)
+      compatiblePipeline ? static_cast<const RenderPipelineState&>(*compatiblePipeline)
                                .getSpvModuleInfo()
                                .usageMaskTextures
                          : 0UL;
@@ -3156,10 +3628,10 @@ BindGroupTextureHandle VulkanContext::createBindGroup(const BindGroupTextureDesc
     if (compatiblePipeline ? (usageMaskPipeline & (1UL << loc)) == 0 : !desc.textures[loc]) {
       continue;
     }
-    const igl::vulkan::VulkanTexture& texture =
+    const VulkanTexture& texture =
         desc.textures[loc] ? static_cast<Texture*>(desc.textures[loc].get())->getVulkanTexture()
                            : *textures_.objects_[0]; // use a dummy texture when necessary
-    const igl::vulkan::VulkanSampler& sampler =
+    const VulkanSampler& sampler =
         desc.samplers[loc]
             ? *samplers_.get(static_cast<SamplerState&>(*desc.samplers[loc]).sampler_)
             : samplers_.objects_[0]; // use a dummy sampler when necessary
@@ -3229,6 +3701,18 @@ BindGroupBufferHandle VulkanContext::createBindGroup(const BindGroupBufferDesc& 
       continue;
     }
     auto* buf = static_cast<Buffer*>(desc.buffers[loc].get());
+    // The descriptor set is written once, below, with the Ring buffer copy current at creation.
+    // Uploads go to the other copies and reads through the bind group are not tracked, so Ring
+    // buffers must be bound with bindBuffer() instead.
+    if (!IGL_DEBUG_VERIFY(!buf->isRingBuffer(),
+                          "Ring buffers are not supported in bind groups (binding location %u)",
+                          loc)) {
+      IGL_LOG_ERROR_ONCE("[IGL] Ring buffers are not supported in bind groups; use bindBuffer()\n");
+      Result::setResult(outResult,
+                        Result::Code::ArgumentInvalid,
+                        "Ring buffers are not supported in bind groups");
+      return {};
+    }
     const bool isDynamic = (desc.isDynamicBufferMask & (1UL << loc)) != 0;
     const bool isUniform = ((buf->getBufferType() & BufferDesc::BufferTypeBits::Uniform) != 0);
     const VkDescriptorType type =
@@ -3432,6 +3916,36 @@ const VulkanFeatures& VulkanContext::features() const noexcept {
   return features_;
 }
 
+bool VulkanContext::supportsLazilyAllocatedMemory() const {
+  return (resourceStorageToVkMemoryPropertyFlags(ResourceStorage::Memoryless, &memoryProperties) &
+          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0 &&
+         !features_.enabled("VK_KHR_portability_subset");
+}
+
+bool VulkanContext::supportsSubpasses() const {
+  // The specification requires every device to have at least 4 color attachments
+  // (maxColorAttachments) and 4 input attachment descriptors per shader stage
+  // (maxPerStageDescriptorInputAttachments), so there are no limits to check
+  static_assert(IGL_COLOR_ATTACHMENTS_MAX <= 4);
+  return vf_.vkCreateRenderPass2 != nullptr && !features_.has_VK_EXT_descriptor_buffer &&
+         !features_.enabled("VK_KHR_portability_subset");
+}
+
+bool VulkanContext::supportsMultiviewSubpasses() const {
+  return supportsSubpasses() && features_.featuresMultiview.multiview == VK_TRUE;
+}
+
+bool VulkanContext::supportsTimers() const {
+  const VkPhysicalDeviceLimits& limits = getVkPhysicalDeviceProperties().limits;
+  return limits.timestampPeriod > 0.0f && limits.timestampComputeAndGraphics == VK_TRUE &&
+         getGraphicsQueueTimestampValidBits() > 0 &&
+         !features_.enabled("VK_KHR_portability_subset");
+}
+
+bool VulkanContext::supportsReusableCommandBuffers() const {
+  return !config_.enableDescriptorIndexing && !features_.has_VK_EXT_descriptor_buffer;
+}
+
 void VulkanContext::syncAcquireNext() noexcept {
   IGL_PROFILER_FUNCTION();
 
@@ -3443,6 +3957,14 @@ void VulkanContext::syncAcquireNext() noexcept {
 
 void VulkanContext::syncMarkSubmitted(VulkanImmediateCommands::SubmitHandle handle) noexcept {
   IGL_PROFILER_FUNCTION();
+
+  // The sync index selects the Ring buffer copy that GPU work reads and Buffer::upload() writes.
+  // A copy must not be written while a submit that read it is in flight, so only submits that read
+  // a Ring buffer copy record their handle and move to the next copy; other submits change nothing.
+  if (!ringBufferReadSinceSubmit) {
+    return;
+  }
+  ringBufferReadSinceSubmit = false;
 
   syncSubmitHandles[syncCurrentIndex] = handle;
 
@@ -3460,6 +3982,20 @@ void VulkanContext::ensureCurrentContextThread() const {
 
 void VulkanContext::setCurrentContextThread() {
   pimpl_->contextThread = std::this_thread::get_id();
+}
+
+bool VulkanContext::isDeviceLost() const noexcept {
+  if (deviceLost_.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  const bool lost =
+      (immediate_ && immediate_->isDeviceLost()) ||
+      (stagingDevice_ && stagingDevice_->immediate && stagingDevice_->immediate->isDeviceLost());
+  if (lost) {
+    // Device loss is permanent, so later calls can skip the queue checks.
+    deviceLost_.store(true, std::memory_order_relaxed);
+  }
+  return lost;
 }
 
 } // namespace igl::vulkan

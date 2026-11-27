@@ -93,17 +93,20 @@ void Framebuffer::copyBytesColorAttachment(ICommandQueue& /* Not Used */,
   const uint32_t layer = getVkLayer(itexture->getType(), range.face, range.layer);
 
   const VulkanContext& ctx = device_.getVulkanContext();
-  ctx.stagingDevice_->getImageData2D(vkTex.getVkImage(),
-                                     range.mipLevel,
-                                     layer, // Layer is either cube face or array layer
-                                     imageRegion,
-                                     vkTex.getProperties(),
-                                     VK_FORMAT_R8G8B8A8_UNORM,
-                                     vkTex.getVulkanTexture().image.imageLayout_,
-                                     vkTex.getVulkanTexture().imageView_.getVkImageAspectFlags(),
-                                     pixelBytes,
-                                     static_cast<uint32_t>(bytesPerRow),
-                                     true); // Flip the image vertically
+  if (!ctx.stagingDevice_->getImageData2D(
+          vkTex.getVkImage(),
+          range.mipLevel,
+          layer, // Layer is either cube face or array layer
+          imageRegion,
+          vkTex.getProperties(),
+          VK_FORMAT_R8G8B8A8_UNORM,
+          vkTex.getVulkanTexture().image.imageLayout_,
+          vkTex.getVulkanTexture().imageView_.getVkImageAspectFlags(),
+          pixelBytes,
+          static_cast<uint32_t>(bytesPerRow),
+          true)) { // Flip the image vertically
+    IGL_LOG_ERROR("Framebuffer::copyBytesColorAttachment(): the readback through staging failed\n");
+  }
 }
 
 void Framebuffer::copyBytesDepthAttachment(ICommandQueue& /*cmdQueue*/,
@@ -143,13 +146,13 @@ void Framebuffer::copyTextureColorAttachment(ICommandQueue& cmdQueue,
     return;
   }
   // If we're doing MSAA, we should be using the resolve color attachment
-  const igl::vulkan::Texture& srcVkTex = static_cast<Texture&>(
+  const Texture& srcVkTex = static_cast<Texture&>(
       srcTexture->getSamples() == 1 ? *srcTexture : *getResolveColorAttachment(index));
 
   if (!IGL_DEBUG_VERIFY(destTexture)) {
     return;
   }
-  const igl::vulkan::Texture& dstVkTex = static_cast<Texture&>(*destTexture);
+  const Texture& dstVkTex = static_cast<Texture&>(*destTexture);
 
   // 1. Transition dst into TRANSFER_DST_OPTIMAL
   ivkImageMemoryBarrier(&ctx.vf_,
@@ -301,7 +304,7 @@ void Framebuffer::validateAttachments() {
   height_ = 0u;
 
   IGL_PROFILER_FUNCTION();
-  auto ensureSize = [this](const vulkan::Texture& tex) {
+  auto ensureSize = [this](const Texture& tex) {
     const uint32_t attachmentWidth = tex.getDimensions().width;
     const uint32_t attachmentHeight = tex.getDimensions().height;
 
@@ -349,12 +352,14 @@ void Framebuffer::validateAttachments() {
 
 VkFramebuffer Framebuffer::getVkFramebuffer(uint32_t mipLevel,
                                             uint32_t layer,
-                                            VkRenderPass pass) const {
+                                            VkRenderPass pass,
+                                            uint32_t renderPassCompatKey) const {
   IGL_PROFILER_FUNCTION();
   // Because Vulkan framebuffers are immutable and we have a method updateDrawable() which can
   // change an attachment, we have to maintain a collection of attachments and map it into a
   // VulkanFramebuffer via unordered_map. The vector of attachments is a key in the hash table.
   Attachments attachments;
+  attachments.renderPassCompatKey = renderPassCompatKey;
 
   for (const auto& colorAttachment : desc_.colorAttachments) {
     // skip invalid attachments
@@ -425,6 +430,8 @@ uint64_t Framebuffer::HashFunction::operator()(const Attachments& attachments) c
   for (const auto& a : attachments.attachments) {
     hash ^= std::hash<VkImageView>()(a);
   }
+  // 0 leaves the hash of the render passes with a single subpass as it is
+  hash ^= static_cast<uint64_t>(attachments.renderPassCompatKey) * 0x9e3779b97f4a7c15ull;
 
   return hash;
 }
@@ -433,13 +440,14 @@ VkRenderPassBeginInfo Framebuffer::getRenderPassBeginInfo(VkRenderPass renderPas
                                                           uint32_t mipLevel,
                                                           uint32_t layer,
                                                           uint32_t numClearValues,
-                                                          const VkClearValue* clearValues) const {
+                                                          const VkClearValue* clearValues,
+                                                          uint32_t renderPassCompatKey) const {
   IGL_PROFILER_FUNCTION();
 
   return VkRenderPassBeginInfo{
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = renderPass,
-      .framebuffer = getVkFramebuffer(mipLevel, layer, renderPass),
+      .framebuffer = getVkFramebuffer(mipLevel, layer, renderPass, renderPassCompatKey),
       .renderArea =
           {
               .offset = {.x = 0, .y = 0},

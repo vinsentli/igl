@@ -81,6 +81,11 @@ class Framebuffer : public WithContext, public IFramebuffer {
 
   [[nodiscard]] bool isSwapchainBound() const override;
 
+  /// Whether the color attachments are textures that IGL attached to a framebuffer object that it
+  /// created. False for the framebuffer of the window system and for CurrentFramebuffer, whose
+  /// color attachment is a placeholder.
+  [[nodiscard]] virtual bool hasTextureAttachments() const = 0;
+
  protected:
   virtual bool isCustomFrameBuffer() const { return false; }
   void attachAsColor(ITexture& texture,
@@ -92,7 +97,7 @@ class Framebuffer : public WithContext, public IFramebuffer {
   GLuint frameBufferID_ = 0;
 
   struct CachedState {
-    FramebufferMode mode = igl::FramebufferMode::Mono;
+    FramebufferMode mode = FramebufferMode::Mono;
     uint8_t layer = 0;
     uint8_t face = 0;
     uint8_t mipLevel = 0;
@@ -158,14 +163,52 @@ class CustomFramebuffer final : public Framebuffer {
   void bind(const RenderPassDesc& renderPass) const override;
   void unbind() const override;
 
+  // opengl::Framebuffer
+  [[nodiscard]] bool hasTextureAttachments() const override;
+
+  /// Whether GL_EXT_multisampled_render_to_texture resolves the multisampled color attachments. The
+  /// framebuffer then attaches their resolve textures instead of them, and the GPU resolves in tile
+  /// memory, so getResolveFramebuffer() is null.
+  [[nodiscard]] bool resolvesImplicitly() const;
+
  private:
   bool isCustomFrameBuffer() const override { return true; }
+  /// The attachments of renderTarget_ that an update replaced
+  struct Replaced {
+    bool color = false;
+    bool resolve = false;
+    bool depthStencil = false;
+  };
+
   void prepareResource(const std::string& debugName, Result* outResult);
   void updateDrawableInternal(SurfaceTextures surfaceTextures, bool updateDepthStencil);
   void applyClearMask(int targetCount) const;
   void setupResolveFramebuffer(Result* outResult);
 
+  /// @returns the number of samples to resolve implicitly with, or 0 if the attachments of
+  /// renderTarget_ do not allow it
+  [[nodiscard]] uint32_t getImplicitResolveSamples() const;
+  void attachTextures() const;
+  void detachTextures() const;
+  void attachColor(size_t index, Texture::AttachmentParams params) const;
+  void attachDepth(Texture::AttachmentParams params) const;
+  void attachStencil(Texture::AttachmentParams params) const;
+  /// Attaches only the textures that `replaced` has an effect on
+  void attachReplacedTextures(const Replaced& replaced) const;
+  /// Detaches the color attachments of a framebuffer that resolved implicitly
+  /// @param previousColor What was attached to color attachment 0, whose texture an update may
+  /// have replaced in renderTarget_ already
+  void detachImplicitColors(const std::shared_ptr<ITexture>& previousColor) const;
+  /// Resolves with the resolve framebuffer after all, with the textures of renderTarget_
+  void fallBackToBlit();
+  /// Attaches the textures of renderTarget_ again after an update replaced those of `replaced`,
+  /// and moves the framebuffer between resolving implicitly and with a blit if they require it
+  /// @param previousColor What was attached to color attachment 0 before the update
+  void reattachTextures(const std::shared_ptr<ITexture>& previousColor, const Replaced& replaced);
+
   bool initialized_ = false;
+  // The number of samples of the multisampled color attachments if resolvesImplicitly()
+  uint32_t implicitSamples_ = 0;
 
   friend class Framebuffer; // Needed to enable copyBytesColorAttachment
   FramebufferDesc renderTarget_; // attachments
@@ -193,6 +236,7 @@ class CurrentFramebuffer final : public Framebuffer {
   Viewport getViewport() const override;
   void bind(const RenderPassDesc& renderPass) const override;
   void unbind() const override;
+  [[nodiscard]] bool hasTextureAttachments() const override;
 
  private:
   Viewport viewport_;

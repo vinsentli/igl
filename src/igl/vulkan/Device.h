@@ -126,6 +126,8 @@ class Device final : public IDevice {
 
   void setCurrentThread() override;
 
+  [[nodiscard]] bool isDeviceLost() const noexcept override;
+
   VulkanContext& getVulkanContext() {
     return *ctx_;
   }
@@ -220,6 +222,8 @@ class Device final : public IDevice {
   [[nodiscard]] size_t getShaderCompilationCountInternal() const;
 
   void setCurrentThreadInternal();
+
+  [[nodiscard]] bool isDeviceLostInternal() const noexcept;
 
   std::unique_ptr<VulkanContext> ctx_;
 
@@ -390,5 +394,9 @@ inline std::shared_ptr<ISpatialScaler> Device::createSpatialScaler(const Spatial
   return false;
 }
 #endif
+
+[[nodiscard]] inline bool Device::isDeviceLost() const noexcept {
+  return isDeviceLostInternal();
+}
 
 } // namespace igl::vulkan

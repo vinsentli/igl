@@ -27,6 +27,69 @@ void logMipmapFailure(const Result& result) {
     IGL_LOG_ERROR_ONCE("Texture::generateMipmap(): %s\n", result.message.c_str());
   }
 }
+
+// Writes `data`, packed as `ITexture::upload()` describes, through the host mapping of a linearly
+// tiled image. Each row goes where `vkGetImageSubresourceLayout()` places it in its level and
+// layer.
+Result uploadThroughMapping(const VulkanContext& ctx,
+                            const VulkanImage& image,
+                            TextureType type,
+                            const TextureFormatProperties& properties,
+                            const TextureRangeDesc& range,
+                            const uint8_t* data,
+                            size_t bytesPerRow) {
+  IGL_PROFILER_FUNCTION();
+
+  const VkImageAspectFlags aspectMask =
+      image.isDepthFormat_
+          ? VK_IMAGE_ASPECT_DEPTH_BIT
+          : (image.isStencilFormat_ ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+  const uint32_t initialLayer = getVkLayer(type, range.face, range.layer);
+  const uint32_t numLayers = getVkLayer(type, range.numFaces, range.numLayers);
+  uint8_t* const mappedPtr = static_cast<uint8_t*>(image.mappedPtr_);
+
+  for (uint32_t mipLevel = range.mipLevel; mipLevel < range.mipLevel + range.numMipLevels;
+       ++mipLevel) {
+    const TextureRangeDesc mipRange = range.atMipLevel(mipLevel);
+    const size_t rowBytes = properties.getBytesPerRow(mipRange);
+    // A nonzero `bytesPerRow` describes the rows of a single level; a chain is always packed.
+    const size_t srcBytesPerRow = (bytesPerRow == 0 || range.numMipLevels > 1) ? rowBytes
+                                                                               : bytesPerRow;
+    const uint32_t numRows =
+        properties.getRows(TextureRangeDesc::new2D(0, 0, mipRange.width, mipRange.height));
+    const VkDeviceSize firstRow = mipRange.y / properties.blockHeight;
+    const VkDeviceSize rowOffset =
+        static_cast<VkDeviceSize>(mipRange.x / properties.blockWidth) * properties.bytesPerBlock;
+
+    for (uint32_t layer = initialLayer; layer < initialLayer + numLayers; ++layer) {
+      const VkImageSubresource subresource = {
+          .aspectMask = aspectMask,
+          .mipLevel = mipLevel,
+          .arrayLayer = layer,
+      };
+      VkSubresourceLayout layout = {};
+      ctx.vf_.vkGetImageSubresourceLayout(
+          ctx.getVkDevice(), image.getVkImage(), &subresource, &layout);
+
+      for (uint32_t z = mipRange.z; z < mipRange.z + mipRange.depth; ++z) {
+        for (uint32_t row = 0; row < numRows; ++row) {
+          const VkDeviceSize dstOffset = layout.offset + z * layout.depthPitch +
+                                         (firstRow + row) * layout.rowPitch + rowOffset;
+          if (dstOffset > image.allocatedSize || image.allocatedSize - dstOffset < rowBytes) {
+            // The rows before this one stay written, and are not flushed.
+            return Result{Result::Code::ArgumentOutOfRange,
+                          "The upload range does not fit in the mapped image memory"};
+          }
+          checked_memcpy(mappedPtr + dstOffset, image.allocatedSize - dstOffset, data, rowBytes);
+          data += srcBytesPerRow;
+        }
+      }
+    }
+  }
+
+  image.flushMappedMemory();
+  return Result();
+}
 } // namespace
 
 Texture::Texture(Device& device, TextureFormat format) : ITexture(format), device_(device) {
@@ -39,6 +102,7 @@ Result Texture::create(const TextureDesc& desc) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
 
   desc_ = desc;
+  requestedStorage_ = desc.storage;
 
   const VulkanContext& ctx = device_.getVulkanContext();
 
@@ -50,7 +114,7 @@ Result Texture::create(const TextureDesc& desc) {
                                 ? ctx.getClosestDepthStencilFormat(desc_.format)
                                 : textureFormatToVkFormat(desc_.format);
 
-  const igl::TextureType type = desc_.type;
+  const TextureType type = desc_.type;
   if (!IGL_DEBUG_VERIFY(type == TextureType::TwoD || type == TextureType::TwoDArray ||
                         type == TextureType::Cube || type == TextureType::ThreeD)) {
     IGL_DEBUG_ABORT("Only 1D, 1D array, 2D, 2D array, 3D and cubemap textures are supported");
@@ -129,21 +193,29 @@ Result Texture::create(const TextureDesc& desc) {
     usageFlags |= getProperties().isDepthOrStencil() ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                                      : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-    if (desc_.storage == igl::ResourceStorage::Memoryless) {
+    if (desc_.storage == ResourceStorage::Memoryless) {
       usageFlags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     }
   }
+  if ((desc_.usage & TextureDesc::TextureUsageBits::InputAttachment) != 0) {
+    usageFlags |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+  }
 
   // For now, always set this flag so we can read it back
-  if (desc_.storage != igl::ResourceStorage::Memoryless) {
+  if (desc_.storage != ResourceStorage::Memoryless) {
     // not supported on transient attachments
     usageFlags |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
 
   IGL_DEBUG_ASSERT(usageFlags != 0, "Invalid usage flags");
 
-  const VkMemoryPropertyFlags memFlags =
+  VkMemoryPropertyFlags memFlags =
       resourceStorageToVkMemoryPropertyFlags(desc_.storage, &ctx.memoryProperties);
+  if (desc_.storage == ResourceStorage::Memoryless && !ctx.supportsLazilyAllocatedMemory()) {
+    // Under the portability subset (MoltenVK), render passes may be split, which defeats tile
+    // memory, so Memoryless images use device-local memory instead of lazily allocated memory.
+    memFlags &= ~VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+  }
 
   const std::string debugNameImage =
       !desc_.debugName.empty() ? IGL_FORMAT("Image: {}", desc_.debugName.c_str()) : "";
@@ -255,9 +327,9 @@ Result Texture::create(const TextureDesc& desc) {
 
   if (desc_.exportability == TextureDesc::TextureExportability::NoExport) {
     image = ctx.createImage(imageType,
-                            VkExtent3D{static_cast<uint32_t>(desc_.width),
-                                       static_cast<uint32_t>(desc_.height),
-                                       static_cast<uint32_t>(desc_.depth)},
+                            VkExtent3D{.width = static_cast<uint32_t>(desc_.width),
+                                       .height = static_cast<uint32_t>(desc_.height),
+                                       .depth = static_cast<uint32_t>(desc_.depth)},
                             vkFormat,
                             static_cast<uint32_t>(desc_.numMipLevels),
                             arrayLayerCount,
@@ -347,10 +419,11 @@ Result Texture::createView(const Texture& baseTexture, const TextureViewDesc& de
   const VulkanTexture& vulkanTexture = *baseTexture.texture_;
 
   desc_ = baseTexture.desc_;
+  requestedStorage_ = baseTexture.requestedStorage_;
   desc_.numLayers = desc.numLayers;
   desc_.numMipLevels = desc.numMipLevels;
 
-  const igl::TextureType type = desc_.type;
+  const TextureType type = desc_.type;
   if (!IGL_DEBUG_VERIFY(type == TextureType::TwoD || type == TextureType::TwoDArray ||
                         type == TextureType::Cube || type == TextureType::ThreeD)) {
     IGL_DEBUG_ABORT("Only 2D, 2D array, 3D and cubemap base textures are supported");
@@ -369,7 +442,7 @@ Result Texture::createView(const Texture& baseTexture, const TextureViewDesc& de
   const std::string debugNameImageView =
       !desc_.debugName.empty() ? IGL_FORMAT("Image View: {}", desc.debugName.c_str()) : "";
 
-  // make a non-owning copy
+  // A non-owning copy: the view's VulkanTexture holds the base texture, which owns the VkImage.
   VulkanImage image(vulkanTexture.image);
   image.isExternallyManaged_ = true;
 
@@ -445,6 +518,10 @@ Result Texture::createView(const Texture& baseTexture, const TextureViewDesc& de
   const VulkanContext& ctx = device_.getVulkanContext();
 
   texture_ = ctx.createTexture(std::move(image), std::move(imageView), desc.debugName.c_str());
+  if (!IGL_DEBUG_VERIFY(texture_)) {
+    return Result(Result::Code::RuntimeError, "Cannot create a texture view");
+  }
+  texture_->baseTexture_ = baseTexture.texture_;
 
   return Result();
 }
@@ -464,35 +541,38 @@ Result Texture::uploadInternal(TextureType /*type*/,
     return Result{};
   }
 
-  const igl::vulkan::VulkanImage& vulkanImage = texture_->image;
-  if (vulkanImage.isMappedPtrAccessible()) {
-    checked_memcpy(
-        vulkanImage.mappedPtr_, vulkanImage.allocatedSize, data, bytesPerRow * range.width);
-    vulkanImage.flushMappedMemory();
-    return Result();
-  }
-
   const VulkanContext& ctx = device_.getVulkanContext();
+  const VulkanImage& vulkanImage = texture_->image;
+  if (vulkanImage.isMappedPtrAccessible()) {
+    return uploadThroughMapping(ctx,
+                                vulkanImage,
+                                desc_.type,
+                                getProperties(),
+                                range,
+                                static_cast<const uint8_t*>(data),
+                                bytesPerRow);
+  }
 
   const VkImageAspectFlags imageAspectFlags = texture_->imageView_.getVkImageAspectFlags();
 
   if (vulkanImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) {
-    ctx.stagingDevice_->imageDataHostCopy(
-                                          vulkanImage, 
+    ctx.stagingDevice_->imageDataHostCopy(vulkanImage, 
                                           desc_.type, 
                                           range, 
                                           getProperties(),
-                                           bytesPerRow, 
-                                           imageAspectFlags, 
-                                           data);
+                                          bytesPerRow, 
+                                          imageAspectFlags, 
+                                          data);
   } else {
-    ctx.stagingDevice_->imageData(vulkanImage,
-                                  desc_.type,
-                                  range,
-                                  getProperties(),
-                                  static_cast<uint32_t>(bytesPerRow),
-                                  imageAspectFlags,
-                                  data);
+    if (!ctx.stagingDevice_->imageData(vulkanImage,
+                                      desc_.type,
+                                      range,
+                                      getProperties(),
+                                      static_cast<uint32_t>(bytesPerRow),
+                                      imageAspectFlags,
+                                      data)) {
+      return Result{Result::Code::RuntimeError, "Cannot upload the texture through staging"};
+	}
   }
 
   // Generate mipmaps if requested by the user
@@ -547,6 +627,10 @@ TextureDesc::TextureUsage Texture::getUsage() const {
   return desc_.usage;
 }
 
+ResourceStorage Texture::getStorage() const {
+  return requestedStorage_;
+}
+
 uint32_t Texture::getSamples() const {
   return desc_.numSamples;
 }
@@ -585,8 +669,21 @@ void Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* 
   }
 
   auto& vkCmdBuffer = static_cast<CommandBuffer&>(cmdBuffer);
-  logMipmapFailure(texture_->image.generateMipmap(vkCmdBuffer.getVkCommandBuffer(),
-                                                  range ? *range : desc_.asRange()));
+  const VkCommandBuffer cmdBuf = vkCmdBuffer.getVkCommandBuffer();
+  if (vkCmdBuffer.isReusable()) {
+    // null while the current slot holds a recording, or once the recording of the slot failed
+    if (cmdBuf == VK_NULL_HANDLE) {
+      return;
+    }
+    // the mipmaps of a UNORM image with sRGB views go through a scratch image that this call owns
+    if (texture_->image.isSrgbMutableFormat_) {
+      vkCmdBuffer.failRecording(Result(Result::Code::Unsupported,
+                                       "A reusable command buffer cannot generate the mipmaps of "
+                                       "a UNORM image with sRGB views"));
+      return;
+    }
+  }
+  logMipmapFailure(texture_->image.generateMipmap(cmdBuf, range ? *range : desc_.asRange()));
 }
 // NOLINTEND(facebook-hte-NullableDereference)
 
@@ -669,12 +766,12 @@ uint32_t Texture::getNumVkLayers() const {
   return desc_.type == TextureType::Cube ? 6u : desc_.numLayers;
 }
 
-void Texture::clearColorTexture(const igl::Color& rgba) {
+void Texture::clearColorTexture(const Color& rgba) {
   if (!texture_) {
     return;
   }
 
-  const igl::vulkan::VulkanImage& img = texture_->image;
+  const VulkanImage& img = texture_->image;
   IGL_DEBUG_ASSERT(img.valid());
 
   const auto& wrapper = img.ctx_->stagingDevice_->immediate->acquire();

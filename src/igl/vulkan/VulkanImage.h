@@ -22,7 +22,7 @@ class VulkanContext;
 struct VulkanImageCreateInfo {
   VkImageUsageFlags usageFlags = 0;
   bool isExternallyManaged = true;
-  VkExtent3D extent = VkExtent3D{0, 0, 0};
+  VkExtent3D extent = VkExtent3D{.width = 0, .height = 0, .depth = 0};
   VkImageType type = VK_IMAGE_TYPE_MAX_ENUM;
   VkFormat imageFormat = VK_FORMAT_UNDEFINED;
   uint32_t mipLevels = 1;
@@ -47,7 +47,7 @@ class VulkanImage final {
               const char* debugName = nullptr,
               VkImageUsageFlags usageFlags = 0,
               bool isExternallyManaged = true,
-              VkExtent3D extent = VkExtent3D{0, 0, 0},
+              VkExtent3D extent = VkExtent3D{.width = 0, .height = 0, .depth = 0},
               VkImageType type = VK_IMAGE_TYPE_MAX_ENUM,
               VkFormat imageFormat = VK_FORMAT_UNDEFINED,
               uint32_t mipLevels = 1,
@@ -75,6 +75,9 @@ class VulkanImage final {
    *
    * If the image is host-visible (`memFlags` contains `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`), then
    * it is memory mapped until the object's destruction.
+   *
+   * If `memFlags` contains `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` and no lazily allocated memory
+   * can back the image, the image is allocated without that flag instead.
    */
   VulkanImage(const VulkanContext& ctx,
               VkExtent3D extent,
@@ -222,9 +225,17 @@ class VulkanImage final {
   }
 
   /**
-   * @brief Returns true if the object is valid
+   * @brief Returns true if the object is valid: constructed, and its construction succeeded.
    */
   [[nodiscard]] bool valid() const;
+
+  /**
+   * @brief The result of the first construction step that failed (`VK_SUCCESS` for a valid image).
+   * An image whose construction failed owns no Vulkan object.
+   */
+  [[nodiscard]] VkResult initResult() const noexcept {
+    return initResult_;
+  }
 
   [[nodiscard]] VkImageUsageFlags getVkImageUsageFlags() const {
     return usageFlags_;
@@ -254,6 +265,12 @@ class VulkanImage final {
                                   const char* debugName = nullptr) const;
   VulkanImageView createImageView(VulkanImageViewCreateInfo createInfo,
                                   const char* debugName = nullptr) const;
+  /**
+   * @brief Destroys the image and its memory at once instead of through deferred tasks and leaves
+   * the object invalid. Only for an image that no GPU work can reference because it was refused
+   * right after it was created. No-op for an invalid image or one whose VkImage is not owned.
+   */
+  void discardNeverSubmitted();
   [[nodiscard]] Result generateMipmap(VkCommandBuffer commandBuffer,
                                       const TextureRangeDesc& range) const;
 
@@ -271,7 +288,7 @@ class VulkanImage final {
                         VkPipelineStageFlags dstStageMask,
                         const VkImageSubresourceRange& subresourceRange) const;
   void clearColorImage(VkCommandBuffer commandBuffer,
-                       const igl::Color& rgba,
+                       const Color& rgba,
                        const VkImageSubresourceRange* subresourceRange = nullptr) const;
 
   [[nodiscard]] VkImageAspectFlags getImageAspectFlags() const;
@@ -303,7 +320,7 @@ class VulkanImage final {
   void* mappedPtr_ = nullptr;
   bool isExternallyManaged_ = false;
   bool isDeferFreeMemory_ = true;
-  VkExtent3D extent_ = {0, 0, 0};
+  VkExtent3D extent_ = {.width = 0, .height = 0, .depth = 0};
   VkImageType type_ = VK_IMAGE_TYPE_MAX_ENUM;
   VkFormat imageFormat_ = VK_FORMAT_UNDEFINED;
   uint32_t mipLevels_ = 1;
@@ -338,8 +355,12 @@ class VulkanImage final {
 #endif
 
  private:
+  /// Destroys what a failing constructor created, clears the handles and records `result`.
+  void failInit(VkResult result);
+
   VkImageTiling tiling_ = VK_IMAGE_TILING_OPTIMAL;
   bool isCoherentMemory_ = false;
+  VkResult initResult_ = VK_SUCCESS;
 
 #if IGL_PLATFORM_WINDOWS || IGL_PLATFORM_LINUX || IGL_PLATFORM_ANDROID
   /**

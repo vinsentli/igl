@@ -95,6 +95,15 @@ class IRenderCommandEncoder : public ICommandEncoder {
     
   virtual void dispatchThreadsPerTile(const Dimensions& threadsPerTile) {}
 
+  /**
+   * @brief Advances to the next subpass declared in RenderPassDesc::subpasses. Call it exactly
+   * subpasses.size() - 1 times before endEncoding(). Requires DeviceFeatures::Subpasses. Bound
+   * state (pipeline, resources, viewport, scissor) persists across the call.
+   */
+  virtual void nextSubpass() {
+    IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
+  }
+
   virtual void draw(size_t vertexCount,
                     uint32_t instanceCount = 1,
                     uint32_t firstVertex = 0,
