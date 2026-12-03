@@ -205,7 +205,7 @@ VkResult VulkanImmediateCommands::wait(const SubmitHandle handle, uint64_t timeo
   if (!IGL_DEBUG_VERIFY(buffers_[handle.bufferIndex].state != RowState::Encoding)) {
     // we are waiting for a buffer which has not been submitted - this is probably a logic error
     // somewhere in the calling code
-    return (VkResult)VK_ERROR_UNKNOWN;
+    return VK_ERROR_UNKNOWN;
   }
 
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_WAIT);
@@ -333,13 +333,13 @@ bool VulkanImmediateCommands::checkDeviceLost(VkResult result) const noexcept {
 
 VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
     const CommandBufferWrapper& wrapper, VkFence signalFence) {
-  //TODO:vinsentli    
-  return submit(wrapper, VK_NULL_HANDLE);
+  return submit(wrapper, VK_NULL_HANDLE, signalFence);
 }
 
 VulkanImmediateCommands::SubmitHandle VulkanImmediateCommands::submit(
     const CommandBufferWrapper& wrapper,
     VkSemaphore presentationSemaphore,
+    VkFence signalFence,
     VkCommandBuffer nextCmdBuf) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_SUBMIT);
 

@@ -145,6 +145,10 @@ class VulkanSwapchain : public std::enable_shared_from_this<VulkanSwapchain> {
     return nullptr;
   }
 
+  [[nodiscard]] bool valid() const noexcept {
+    return true;
+  }
+
   [[nodiscard]] VkSemaphore getWaitSemaphore() const noexcept;
 
   [[nodiscard]] VkSemaphore getSignalSemaphore() const noexcept;

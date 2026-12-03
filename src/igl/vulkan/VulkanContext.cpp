@@ -218,89 +218,9 @@ bool validateImageLimits(VkImageType imageType,
 
 namespace igl::vulkan {
 
-//@tencent only
-
-// FNV-1a（Fowler-Noll-Vo）Non-cryptographic Hash Function）
-namespace {
-inline size_t fnv1aBytes(const void* data, size_t size) {
-  // 64-bit FNV-1a
-  const auto* p = static_cast<const uint8_t*>(data);
-  size_t h = 0xCBF29CE484222325ull;    // standard FNV-1a-64 offset basis
-  for (size_t i = 0; i < size; ++i) {
-    h ^= p[i];
-    h *= 0x100000001B3ull;   // standard FNV-1a-64 prime
-  }
-  return h;
-}
-} // namespace
-
-struct TexturesKey {
-  struct Slot {
-    VkImageView view{};
-    VkSampler sampler{};
-  };
-  uint32_t maxLoc{};
-  std::array<Slot, IGL_TEXTURE_SAMPLERS_MAX> slots{};
-  bool operator==(const TexturesKey& o) const {
-    return maxLoc == o.maxLoc &&
-           std::memcmp(slots.data(), o.slots.data(), maxLoc * sizeof(Slot)) == 0;
-  }
-  struct Hash {
-    size_t operator()(const TexturesKey& k) const noexcept {
-      // maxLoc + the first maxLoc slots' bytes. A shader that only samples slot 0 or 1 hashes
-      // ~32 bytes instead of the full 256 -- an ~8x reduction on the FNV inner loop.
-      constexpr size_t kHead = offsetof(TexturesKey, slots);
-      const size_t bodyBytes = k.maxLoc * sizeof(Slot);
-      return fnv1aBytes(&k, kHead + bodyBytes);
-    }
-  };
-};
-
-struct StorageImagesKey {
-  std::array<VkImageView, IGL_TEXTURE_SAMPLERS_MAX> views{};
-  bool operator==(const StorageImagesKey& o) const {
-    return views == o.views;
-  }
-  struct Hash {
-    size_t operator()(const StorageImagesKey& k) const noexcept {
-      return fnv1aBytes(&k, sizeof(k));
-    }
-  };
-};
-
-struct BuffersKey {
-  struct Slot {
-    uint32_t binding{};
-    VkBuffer buffer{};
-    VkDeviceSize offset{};
-    VkDeviceSize range{};
-    bool operator==(const Slot& o) const {
-      return binding == o.binding && buffer == o.buffer && offset == o.offset &&
-             range == o.range;
-    }
-  };
-  uint32_t count{};
-  std::array<Slot, IGL_UNIFORM_BLOCKS_BINDING_MAX> slots{};
-  bool operator==(const BuffersKey& o) const {
-    return count == o.count &&
-           std::memcmp(slots.data(), o.slots.data(), count * sizeof(Slot)) == 0;
-  }
-  struct Hash {
-    size_t operator()(const BuffersKey& k) const noexcept {
-      // count + the first k.count slots' bytes (trailing zero-padding is skipped so a
-      // typical dynamic-UBO call with count == 1..4 hashes ~100 bytes instead of ~776).
-      constexpr size_t kHead = offsetof(BuffersKey, slots);
-      const size_t bodyBytes = k.count * sizeof(Slot);
-      return fnv1aBytes(&k, kHead + bodyBytes);
-    }
-  };
-};
-
-//@tencent only
 static_assert(std::is_trivially_copyable_v<DeviceQueues>);
 
 // @fb-only
-template <typename Key>
 class DescriptorPoolsArena final {
  public:
   DescriptorPoolsArena(const VulkanContext& ctx,
@@ -407,37 +327,6 @@ class DescriptorPoolsArena final {
     numRemainingDSetsInPool_--;
     return dset;
   }
-  
-  //@tencent only
-  // Acquire a descriptor set for a given binding key.
-  //   - On cache hit: returns {cachedDset, /*isFresh=*/false}. Caller can bind directly and MUST
-  //     NOT call vkUpdateDescriptorSets on it (that would corrupt other in-flight uses).
-  //   - On miss: bump-allocates a new dset, records it in the cache, and returns
-  //     {dset, /*isFresh=*/true}. Caller is expected to vkUpdateDescriptorSets before binding.
-  [[nodiscard]] std::pair<VkDescriptorSet, bool> acquireDescriptorSet(
-      VulkanImmediateCommands& ic,
-      VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
-      const Key& key) {
-    // Fast path: consecutive draws typically re-issue the same binding key. A single
-    // Key equality comparison beats hashing + bucket walk on the hot path. The
-    // hasLast_ flag is invalidated by switchToNewDescriptorPool alongside dsetCache_.
-    if (hasLast_ && lastKey_ == key) {
-      return {lastDset_, false};
-    }
-    if (auto it = dsetCache_.find(key); it != dsetCache_.end()) {
-      lastKey_ = key;
-      lastDset_ = it->second;
-      hasLast_ = true;
-      return {it->second, false};
-    }
-    VkDescriptorSet dset = getNextDescriptorSet(ic, nextSubmitHandle);
-    dsetCache_.emplace(key, dset);
-    lastKey_ = key;
-    lastDset_ = dset;
-    hasLast_ = true;
-    return {dset, true};
-  }
-  //@tencent only
 
  private:
   void switchToNewDescriptorPool(VulkanImmediateCommands& ic,
@@ -456,12 +345,6 @@ class DescriptorPoolsArena final {
         pool_ = p.pool;
         allocatedDSet_ = std::move(p.allocatedDSet);
         dsetCursor_ = 0;
-		//@tencent only
-        // The old pool is being recycled: every dset it produced is about to be re-issued
-        // by the bump allocator, so any cached key->dset mapping is stale.
-        dsetCache_.clear();
-        hasLast_ = false;
-		//@tencent only
         isNewPool_ = false;
         extinct_.pop_front();
         return;
@@ -487,28 +370,10 @@ class DescriptorPoolsArena final {
         &ctx_.vf_, device_, VK_OBJECT_TYPE_DESCRIPTOR_POOL, (uint64_t)pool_, dpDebugName_.c_str()));
     allocatedDSet_.clear();
     dsetCursor_ = 0;
-	//@tencent only
-    // A brand new pool has no dsets yet; drop cached mappings that pointed into old pools.
-    dsetCache_.clear();
-    hasLast_ = false;
-	//@tencent only
     isNewPool_ = true;
   }
 
-private:
-  //@tencent only
-  // Full key->dset cache within the current pool. Cleared whenever the arena advances to a
-  // fresh pool or recycles an extinct one (see switchToNewDescriptorPool). A cached dset is
-  // safe to bind again as long as we don't rewrite it, which is exactly what a hit does.
-  std::unordered_map<Key, VkDescriptorSet, typename Key::Hash> dsetCache_;
-
-  // Single-slot fast path in front of dsetCache_. Kept in sync with dsetCache_: any code
-  // that clears the map must also set hasLast_ = false.
-  Key lastKey_{};
-  VkDescriptorSet lastDset_ = VK_NULL_HANDLE;
-  bool hasLast_ = false;
-  //@tencent only
-
+ private:
   static constexpr uint32_t kNumDSetsPerPool = 64;
 
   const VulkanContext& ctx_;
@@ -557,9 +422,9 @@ class DescriptorBuffersArena final {
     const auto& props = ctx_.getVkPhysicalDeviceDescriptorBufferProperties();
     const VkDeviceSize maxRange =
         std::min(props.maxSamplerDescriptorBufferRange, props.maxResourceDescriptorBufferRange);
-    bufferSize_ =
-        maxRange > 0 ? static_cast<uint32_t>(std::min<VkDeviceSize>(kMaxBufferSize, maxRange))
-                     : kMaxBufferSize;
+    kBufferSize =
+        maxRange > 0 ? static_cast<uint32_t>(std::min<VkDeviceSize>(kBufferSize, maxRange))
+                     : kBufferSize;
     buffer_ = createNewBuffer();
   }
 
@@ -611,7 +476,7 @@ class DescriptorBuffersArena final {
  private:
   [[nodiscard]] DescriptorBuffer createNewBuffer() const {
     return DescriptorBuffer{
-        .buffer = ctx_.createBuffer(bufferSize_,
+        .buffer = ctx_.createBuffer(kBufferSize,
                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                         VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
                                         VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
@@ -622,9 +487,8 @@ class DescriptorBuffersArena final {
   }
 
  private:
-  static constexpr uint32_t kMaxBufferSize = 512 * 1024;
+  uint32_t kBufferSize = 512 * 1024;
   const VulkanContext& ctx_;
-  uint32_t bufferSize_ = kMaxBufferSize;
   DescriptorBuffer buffer_;
   std::deque<DescriptorBuffer> extinct_;
 };
@@ -722,32 +586,11 @@ struct DescriptorSetLayoutCacheKeyHash {
 // @fb-only
 struct DescriptorPoolsArenas final {
   // :)
-  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena<TexturesKey>>>
+  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena>>
       arenaCombinedImageSamplers;
-  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena<BuffersKey>>>
-      arenaBuffers;
-  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena<StorageImagesKey>>>
+  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena>> arenaBuffers;
+  std::unordered_map<VkDescriptorSetLayout, std::unique_ptr<DescriptorPoolsArena>>
       arenaStorageImages;
-<<<<<<< HEAD
-  // Cache of VkDescriptorSetLayout handles keyed by their descriptor bindings/flags. Since the
-  // engine only uses a handful of distinct binding layouts, this collapses per-pipeline dsl
-  // handles into a small set of shared handles, so that arenas above (keyed by handle) also
-  // become shared automatically. Owned by the context; entries live until the context is
-  // destroyed.
-  std::unordered_map<DescriptorSetLayoutCacheKey,
-                     VkDescriptorSetLayout,
-                     DescriptorSetLayoutCacheKeyHash>
-      dslCache;
-  std::unique_ptr<VulkanDescriptorSetLayout> dslBindless; // everything
-  std::unique_ptr<DescriptorBuffersArena> descriptorBuffersArena;
-  std::unique_ptr<VulkanDescriptorSetLayout> dslGlobalBuffers;  //@tencent only
-  std::vector<util::BufferDescription> dslGlobalBufferDescs;  //@tencent only
-  VkDescriptorPool dpBindless = VK_NULL_HANDLE;
-  VkDescriptorSet dsBindless = VK_NULL_HANDLE;
-  uint32_t currentMaxBindlessTextures = 8;
-  uint32_t currentMaxBindlessSamplers = 8;
-=======
->>>>>>> main
 
   // Returns the descriptor pools of all the arenas, which no longer destroy them
   [[nodiscard]] std::vector<VkDescriptorPool> releasePools() {
@@ -761,10 +604,9 @@ struct DescriptorPoolsArenas final {
   }
 
   // NOLINTBEGIN(readability-identifier-naming)
-  DescriptorPoolsArena<TexturesKey>& getOrCreateArena_CombinedImageSamplers(
-      const VulkanContext& ctx,
-      VkDescriptorSetLayout dsl,
-      uint32_t numBindings)
+  DescriptorPoolsArena& getOrCreateArena_CombinedImageSamplers(const VulkanContext& ctx,
+                                                               VkDescriptorSetLayout dsl,
+                                                               uint32_t numBindings)
   // NOLINTEND(readability-identifier-naming)
   {
     auto it = arenaCombinedImageSamplers.find(dsl);
@@ -772,34 +614,24 @@ struct DescriptorPoolsArenas final {
       return *it->second;
     }
     arenaCombinedImageSamplers[dsl] =
-        std::make_unique<DescriptorPoolsArena<TexturesKey>>(ctx,
-                                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                                            dsl,
-                                                            numBindings,
-                                                            "arenaCombinedImageSamplers_");
+        std::make_unique<DescriptorPoolsArena>(ctx,
+                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               dsl,
+                                               numBindings,
+                                               "arenaCombinedImageSamplers_");
     return *arenaCombinedImageSamplers[dsl].get();
   }
   // NOLINTBEGIN(readability-identifier-naming)
-<<<<<<< HEAD
-  DescriptorPoolsArena<StorageImagesKey>& getOrCreateArena_StorageImages(const VulkanContext& ctx,
-                                                                         VkDescriptorSetLayout dsl,
-                                                                         uint32_t numBindings)
-=======
   DescriptorPoolsArena& getOrCreateArena_StorageImages(const VulkanContext& ctx,
                                                        VkDescriptorSetLayout dsl,
                                                        uint32_t numStorageImages,
                                                        uint32_t numInputAttachments)
->>>>>>> main
   // NOLINTEND(readability-identifier-naming)
   {
     auto it = arenaStorageImages.find(dsl);
     if (it != arenaStorageImages.end()) {
       return *it->second;
     }
-<<<<<<< HEAD
-    arenaStorageImages[dsl] = std::make_unique<DescriptorPoolsArena<StorageImagesKey>>(
-        ctx, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsl, numBindings, "arenaStorageImages_");
-=======
     if (numInputAttachments) {
       arenaStorageImages[dsl] =
           std::make_unique<DescriptorPoolsArena>(ctx,
@@ -813,14 +645,13 @@ struct DescriptorPoolsArenas final {
       arenaStorageImages[dsl] = std::make_unique<DescriptorPoolsArena>(
           ctx, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsl, numStorageImages, "arenaStorageImages_");
     }
->>>>>>> main
     return *arenaStorageImages[dsl].get();
   }
   // NOLINTBEGIN(readability-identifier-naming)
-  DescriptorPoolsArena<BuffersKey>& getOrCreateArena_Buffers(const VulkanContext& ctx,
-                                                             VkDescriptorSetLayout dsl,
-                                                             uint32_t numBindings,
-                                                             bool useDynamic)
+  DescriptorPoolsArena& getOrCreateArena_Buffers(const VulkanContext& ctx,
+                                                 VkDescriptorSetLayout dsl,
+                                                 uint32_t numBindings,
+                                                 bool useDynamic)
   // NOLINTEND(readability-identifier-naming)
   {
     auto it = arenaBuffers.find(dsl);
@@ -832,13 +663,12 @@ struct DescriptorPoolsArenas final {
     const VkDescriptorType uboType = useDynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                                                 : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 
-    arenaBuffers[dsl] = std::make_unique<DescriptorPoolsArena<BuffersKey>>(
-        ctx,
-        uboType,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        dsl,
-        numBindings,
-        "arenaBuffers_");
+    arenaBuffers[dsl] = std::make_unique<DescriptorPoolsArena>(ctx,
+														        uboType,
+														        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+														        dsl,
+														        numBindings,
+														        "arenaBuffers_");
     return *arenaBuffers[dsl].get();
   }
 };
@@ -861,6 +691,8 @@ struct VulkanContextImpl final {
       dslCache;
   std::unique_ptr<VulkanDescriptorSetLayout> dslBindless; // everything
   std::unique_ptr<DescriptorBuffersArena> descriptorBuffersArena;
+  std::unique_ptr<VulkanDescriptorSetLayout> dslGlobalBuffers;  //@tencent only
+  std::vector<util::BufferDescription> dslGlobalBufferDescs;  //@tencent only
   VkDescriptorPool dpBindless = VK_NULL_HANDLE;
   VkDescriptorSet dsBindless = VK_NULL_HANDLE;
   uint32_t currentMaxBindlessTextures = 8;
@@ -2058,7 +1890,7 @@ Result VulkanContext::present() const {
   }
 
 #if USE_DEFAULT_SWAPCHAIN
-  return swapchain_->present(immediate_->getPresentSemaphore());
+  return swapchain_->present(swapchain_->getPresentSemaphore());
 #else
   return swapchain_->present();
 #endif
@@ -2118,22 +1950,6 @@ VulkanImage VulkanContext::createImage(VkImageType imageType,
     return VulkanImage();
   }
 
-<<<<<<< HEAD
-  return {*this,
-          extent,
-          imageType,
-          format,
-          mipLevels,
-          arrayLayers,
-          tiling,
-          usageFlags,
-          memFlags,
-          flags,
-          samples,
-          debugName,
-          false,
-          compress};
-=======
   VulkanImage image{*this,
                     extent,
                     imageType,
@@ -2145,14 +1961,15 @@ VulkanImage VulkanContext::createImage(VkImageType imageType,
                     memFlags,
                     flags,
                     samples,
-                    debugName};
+                    debugName,
+                    false, /*isSrgbMutableFormat*/
+                    compress};
   if (!image.valid()) {
     Result::setResult(outResult, getResultFromVkResult(image.initResult()));
     return VulkanImage();
   }
   Result::setOk(outResult);
   return image;
->>>>>>> main
 }
 
 #if defined(IGL_ANDROID_HWBUFFER_SUPPORTED)
@@ -2643,14 +2460,9 @@ void VulkanContext::updateBindingsTextures(VkCommandBuffer IGL_NONNULL cmdBuf,
                                            const util::SpvModuleInfo& info) const {
   IGL_PROFILER_FUNCTION();
 
-<<<<<<< HEAD
-  auto& arena = pimpl_->getOrCreateArena_CombinedImageSamplers(
-      *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
-=======
   DescriptorPoolsArena& arena =
       getDescriptorPoolsArenas(arenas).getOrCreateArena_CombinedImageSamplers(
           *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
->>>>>>> main
 
   VkDescriptorSet dset = arena.getNextDescriptorSet(*immediate_, nextSubmitHandle);
 
@@ -2715,16 +2527,11 @@ void VulkanContext::updateBindingsStorageImages(
     const util::SpvModuleInfo& info) const {
   IGL_PROFILER_FUNCTION();
 
-<<<<<<< HEAD
-  auto& arena = pimpl_->getOrCreateArena_StorageImages(
-      *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
-=======
   DescriptorPoolsArena& arena = getDescriptorPoolsArenas(arenas).getOrCreateArena_StorageImages(
       *this,
       dsl.getVkDescriptorSetLayout(),
       static_cast<uint32_t>(info.images.size()),
       static_cast<uint32_t>(info.inputAttachments.size()));
->>>>>>> main
 
   VkDescriptorSet dset = arena.getNextDescriptorSet(*immediate_, nextSubmitHandle);
 
@@ -2800,44 +2607,28 @@ void VulkanContext::updateBindingsStorageImages(
   }
 }
 
-<<<<<<< HEAD
-void VulkanContext::updateBindingsBuffers(
-    VkCommandBuffer IGL_NONNULL cmdBuf,
-    VkPipelineLayout layout,
-    VkPipelineBindPoint bindPoint,
-    uint32_t descriptorSet,
-    VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
-    BindingsBuffers& data,
-    const VulkanDescriptorSetLayout& dsl,
-    const std::vector<util::BufferDescription>& info) const {
-=======
 void VulkanContext::updateBindingsBuffers(VkCommandBuffer IGL_NONNULL cmdBuf,
                                           VkPipelineLayout layout,
                                           VkPipelineBindPoint bindPoint,
+                                          uint32_t descriptorSet,
                                           VulkanImmediateCommands::SubmitHandle nextSubmitHandle,
                                           DescriptorPoolsArenas* IGL_NULLABLE arenas,
                                           BindingsBuffers& data,
                                           const VulkanDescriptorSetLayout& dsl,
-                                          const util::SpvModuleInfo& info) const {
->>>>>>> main
+                                          const std::vector<util::BufferDescription>& info) const {
   IGL_PROFILER_FUNCTION();
   if (info.empty()) {
     return;
   }
 
-<<<<<<< HEAD
   auto expectBufferCount = std::count_if(info.begin(), info.end(),[descriptorSet](const util::BufferDescription& buffer){
       return buffer.descriptorSet == descriptorSet;
   });
-=======
-  DescriptorPoolsArena& arena = getDescriptorPoolsArenas(arenas).getOrCreateArena_Buffers(
-      *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings);
->>>>>>> main
 
   if (!expectBufferCount) return;
 
-  auto& arena =
-          pimpl_->getOrCreateArena_Buffers(*this, dsl.getVkDescriptorSetLayout(), dsl.numBindings, false);
+  DescriptorPoolsArena& arena = getDescriptorPoolsArenas(arenas).getOrCreateArena_Buffers(
+    *this, dsl.getVkDescriptorSetLayout(), dsl.numBindings, false);
   VkDescriptorSet dset = arena.getNextDescriptorSet(*immediate_, nextSubmitHandle);
 
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
@@ -3058,20 +2849,17 @@ bool VulkanContext::updateBindingsBuffersByDescriptorBuffer(
     const VulkanDescriptorSetLayout& dsl,
     const std::vector<util::BufferDescription>& info) {
   IGL_PROFILER_FUNCTION();
-<<<<<<< HEAD
   if (info.empty()) {
-    return;
-=======
-  if (info.buffers.empty()) {
     return true;
->>>>>>> main
   }
 
   auto expectBufferCount = std::count_if(info.begin(), info.end(),[descriptorSet](const util::BufferDescription& buffer){
     return buffer.descriptorSet == descriptorSet;
   });
 
-  if (!expectBufferCount) return;
+  if (!expectBufferCount) { 
+    return true;
+  }
 
   auto uniformBufferDescriptorSize =
       vkPhysicalDeviceDescriptorBufferProperties_.uniformBufferDescriptorSize;
@@ -3137,10 +2925,7 @@ bool VulkanContext::updateBindingsBuffersByDescriptorBuffer(
   uint32_t bufferIndex = 0;
   VkDeviceSize offsets = originOffset;
   vf_.vkCmdSetDescriptorBufferOffsetsEXT(
-<<<<<<< HEAD
       cmdBuf, bindPoint, layout, descriptorSet, 1, &bufferIndex, &offsets);
-=======
-      cmdBuf, bindPoint, layout, kBindPoint_Buffers, 1, &bufferIndex, &offsets);
 
   return true;
 }
@@ -3211,7 +2996,6 @@ bool VulkanContext::isRecordingSlot(VkCommandBuffer cmdBuf) const {
       imageLayoutJournals_.begin(),
       imageLayoutJournals_.end(),
       [cmdBuf](const ImageLayoutJournal* journal) { return journal->cmdBuf == cmdBuf; });
->>>>>>> main
 }
 
 void VulkanContext::deferredTask(std::packaged_task<void()>&& task, SubmitHandle handle) const {

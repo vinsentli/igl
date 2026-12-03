@@ -338,15 +338,16 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
   }
   if ((isDirtyFlags_ & DirtyFlagBits_Buffers) != 0) {
     if (!hasBindGlobalBuffers_) {
-      hasBindGlobalBuffers_ = true;
       ctx_.updateBindingsBuffers(cmdBuffer_,
                                  layout,
                                  bindPoint_,
                                  kBindPoint_GlobalBuffers,
                                  nextSubmitHandle_,
+                                 arenas_,
                                  bindingsBuffers_,
                                  ctx_.getGlobalUBOVulkanDescriptorSetLayout(),
                                  ctx_.getGlobalUBOBufferDescs());
+      hasBindGlobalBuffers_ = true;
     }
     ctx_.updateBindingsBuffers(cmdBuffer_,
                                layout,

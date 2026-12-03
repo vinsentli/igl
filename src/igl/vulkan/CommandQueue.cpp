@@ -167,6 +167,7 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
   const auto submitHandle =
       ctx.immediate_->submit(cmdBuffer->wrapper_ ? *cmdBuffer->wrapper_ : ctx.immediate_->acquire(),
                              presentationSemaphore,
+                             VK_NULL_HANDLE,
                              slot ? slot->commands.front() : VK_NULL_HANDLE);
   // the draw statistics count the draws of the slots that run
   if (slot) {
@@ -208,17 +209,17 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
     }
     VkFence signalFence = ctx.swapchain_->getAcquireFence();
 
-    const auto submitHandle = ctx.immediate_->submit(cmdBuffer->wrapper_, signalFence);
+    const auto submitHandle = ctx.immediate_->submit(*cmdBuffer->wrapper_, signalFence);
 
     if (signalFence) {
       //如果有signalFence，必须要让wrapper_中的fence_激活一下，否则会一直处于等待状态，导致画面卡住
-      cmdBuffer->wrapper_.fence.signal(ctx.immediate_->queue_);
+      cmdBuffer->wrapper_->fence.signal(ctx.immediate_->queue_);
     }
 
     ctx.present();
     return finishCommandBuffer(submitHandle);
   } else {
-    const auto submitHandle = ctx.immediate_->submit(cmdBuffer->wrapper_);
+    const auto submitHandle = ctx.immediate_->submit(*cmdBuffer->wrapper_);
     return finishCommandBuffer(submitHandle);
   }
 #endif

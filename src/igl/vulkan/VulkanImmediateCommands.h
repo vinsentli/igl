@@ -248,6 +248,7 @@ class VulkanImmediateCommands final {
   /// after the one of `wrapper`, such as the recording of a reusable command buffer.
   SubmitHandle submit(const CommandBufferWrapper& wrapper,
                       VkSemaphore presentationSemaphore,
+                      VkFence signalFence,
                       VkCommandBuffer nextCmdBuf = VK_NULL_HANDLE);
 
   /// @brief Resets all commands buffers and their associated fences that are valid, are not being
