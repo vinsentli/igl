@@ -363,7 +363,7 @@ BackendVersion Device::getBackendVersion() const {
   return {.flavor = BackendFlavor::WebGPU, .majorVersion = 1, .minorVersion = 0};
 }
 
-std::string Device::getDeviceName() const{
+std::string Device::getDeviceName() const {
   //TODO:vinsentli
   return "webgpu";
 }

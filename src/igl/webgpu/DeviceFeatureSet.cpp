@@ -196,12 +196,15 @@ bool DeviceFeatureSet::getFeatureLimits(DeviceFeatureLimits featureLimits, size_
   case DeviceFeatureLimits::ShaderStorageBufferOffsetAlignment:
     result = limits_.minStorageBufferOffsetAlignment;
     return true;
-  case DeviceFeatureLimits::MaxAnisotropicFiltering://TODO:vinsentli
-  case DeviceFeatureLimits::MaxVertexShaderStorageBlocks://TODO:vinsentli
-  case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks://TODO:vinsentli
-  case DeviceFeatureLimits::MaxComputeShaderStorageBlocks://TODO:vinsentli
-    //TODO:vinsentli
+  case DeviceFeatureLimits::MaxAnisotropicFiltering://@tencent
     result = 1;
+    return true;
+  case DeviceFeatureLimits::MaxVertexShaderStorageBlocks://@tencent
+    result = 0;
+    return true;
+  case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks://@tencent
+  case DeviceFeatureLimits::MaxComputeShaderStorageBlocks://@tencent
+    result = limits_.maxStorageBuffersPerShaderStage;
     return true;
   case DeviceFeatureLimits::MaxTextureDimension1D2D:
     result = std::min(limits_.maxTextureDimension1D, limits_.maxTextureDimension2D);
