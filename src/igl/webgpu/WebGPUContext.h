@@ -207,7 +207,7 @@ class WebGPUContext final {
 
   /// Features enabled when the adapter offers them and WebGPUContextDesc::requestOptionalFeatures
   /// is set.
-  [[nodiscard]] static std::span<const WGPUFeatureName> getOptionalFeatures() noexcept;
+//  [[nodiscard]] static std::span<const WGPUFeatureName> getOptionalFeatures() noexcept;
 
   /// Parses a case-sensitive backend name ("metal", "vulkan", "null", "d3d12", "d3d11", "opengl",
   /// "opengles").

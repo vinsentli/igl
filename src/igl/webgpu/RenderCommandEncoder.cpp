@@ -279,7 +279,8 @@ void RenderCommandEncoder::bindVertexBuffer(uint32_t index,
 
 void RenderCommandEncoder::bindIndexBuffer(IBuffer& buffer,
                                            IndexFormat format,
-                                           size_t bufferOffset) {
+                                           size_t bufferOffset,
+                                           bool /*bindVAO*/) {
   if (!pass_) {
     return;
   }

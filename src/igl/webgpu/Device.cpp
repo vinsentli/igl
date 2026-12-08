@@ -363,6 +363,11 @@ BackendVersion Device::getBackendVersion() const {
   return {.flavor = BackendFlavor::WebGPU, .majorVersion = 1, .minorVersion = 0};
 }
 
+std::string Device::getDeviceName() const{
+  //TODO:vinsentli
+  return "webgpu";
+}
+
 size_t Device::getCurrentDrawCount() const {
   return drawCount_.load(std::memory_order_relaxed);
 }

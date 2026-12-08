@@ -218,7 +218,8 @@ void CommandBuffer::copyTextureToBuffer(ITexture& src,
                                         IBuffer& dst,
                                         uint64_t dstOffset,
                                         uint32_t level,
-                                        uint32_t layer) {
+                                        uint32_t layer,
+                                        ImageAspectFlags /*aspect*/) {
   if (submitted_) {
     return;
   }

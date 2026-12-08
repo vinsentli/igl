@@ -8,7 +8,7 @@
 #pragma once
 
 #include <webgpu/webgpu.h>
-#include <igl/Config.h>
+#include <igl/IGLConfig.h>
 #include <igl/IGLFolly.h>
 
 #if IGL_PLATFORM_EMSCRIPTEN

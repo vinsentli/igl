@@ -138,7 +138,7 @@ Result SamplerState::create(const SamplerStateDesc& desc) {
                           : Result(Result::Code::InvalidOperation, "Cannot create VulkanSampler");
 }
 
-uint32_t SamplerState::getSamplerId() const {
+uint64_t SamplerState::getSamplerId() const {
   const VulkanSampler* sampler = device_.getVulkanContext().samplers_.get(sampler_);
   return sampler ? sampler->samplerId : 0;
 }

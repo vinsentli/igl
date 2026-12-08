@@ -28,11 +28,12 @@ namespace igl::webgpu {
 //   group 1: the buffer at IGL index i at @binding(i)
 //   group 2: storage texture i at @binding(i)
 //   group 3: push-constant emulation, @binding(0)
-inline constexpr uint32_t kTextureGroup = 0;
+inline constexpr uint32_t kGlobalBufferGroup = 0;
+inline constexpr uint32_t kTextureGroup = 2;
 inline constexpr uint32_t kBufferGroup = 1;
-inline constexpr uint32_t kStorageTextureGroup = 2;
-inline constexpr uint32_t kPushConstantGroup = 3;
-inline constexpr uint32_t kNumBindGroups = 4;
+inline constexpr uint32_t kStorageTextureGroup = 3;
+inline constexpr uint32_t kPushConstantGroup = 4;
+inline constexpr uint32_t kNumBindGroups = 5;
 /// Size of the uniform buffer that emulates push constants
 /// (DeviceFeatureLimits::MaxPushConstantBytes).
 inline constexpr uint32_t kMaxPushConstantBytes = 128;

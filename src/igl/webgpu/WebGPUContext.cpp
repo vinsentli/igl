@@ -209,9 +209,9 @@ WebGPUContext::~WebGPUContext() {
   instance_ = nullptr;
 }
 
-std::span<const WGPUFeatureName> WebGPUContext::getOptionalFeatures() noexcept {
-  return kOptionalFeatures;
-}
+//std::span<const WGPUFeatureName> WebGPUContext::getOptionalFeatures() noexcept {
+//  return kOptionalFeatures;
+//}
 
 std::optional<WGPUBackendType> WebGPUContext::parseBackendType(std::string_view name) {
   if (name == "metal") {

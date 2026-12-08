@@ -36,14 +36,14 @@ class SamplerState final : public ISamplerState {
    */
   [[nodiscard]] bool isYUV() const noexcept override;
 
-  [[nodiscard]] uint32_t getSamplerId() const override {
+  [[nodiscard]] uint64_t getSamplerId() const override {
     return samplerId_;
   }
 
  private:
   id<MTLSamplerState> value_;
   BindlessResources* bindlessResources_ = nullptr;
-  uint32_t samplerId_ = 0;
+  uint64_t samplerId_ = 0;
 };
 
 } // namespace igl::metal

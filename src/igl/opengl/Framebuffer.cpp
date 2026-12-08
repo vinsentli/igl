@@ -260,7 +260,7 @@ bool isImplicitDepthStencil(IContext& context,
           attachment.texture->getSamples() == samples &&
           supportsImplicitSamples(context, *attachment.texture, samples));
 }
-} // namespace
+//} // namespace
 
 FramebufferBindingGuard::FramebufferBindingGuard(IContext& context) : context_(context) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);

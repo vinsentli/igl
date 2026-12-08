@@ -215,7 +215,7 @@ class ISamplerState : public ITrackedResource<ISamplerState> {
    * what shaders address it with in bindless rendering. Backends without bindless support
    * return 0, which is always a valid (dummy) sampler.
    */
-  [[nodiscard]] virtual uint32_t getSamplerId() const {
+  [[nodiscard]] virtual uint64_t getSamplerId() const {
     return 0;
   }
 };

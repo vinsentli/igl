@@ -63,6 +63,7 @@ class Texture final : public ITexture {
   [[nodiscard]] ResourceStorage getStorage() const override;
   [[nodiscard]] uint32_t getSamples() const override;
   [[nodiscard]] uint32_t getNumMipLevels() const override;
+  [[nodiscard]] void* getMapMemoryAddress() const override;
   void generateMipmap(ICommandQueue& cmdQueue,
                       const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
   void generateMipmap(ICommandBuffer& cmdBuffer,

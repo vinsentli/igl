@@ -117,8 +117,11 @@ struct RenderPassDesc {
   struct SubpassDesc {
     uint8_t colorAttachmentMask = 0; ///< Color attachments written by this subpass
     uint8_t inputAttachmentMask = 0; ///< Color attachments read by this subpass
-    bool operator==(const SubpassDesc& other) const = default;
-    bool operator!=(const SubpassDesc& other) const = default;
+    bool operator==(const SubpassDesc& other) const {
+      return colorAttachmentMask == other.colorAttachmentMask &&
+             inputAttachmentMask == other.inputAttachmentMask;
+    }
+    bool operator!=(const SubpassDesc& other) const { return !(*this == other); }
   };
   // NOLINTNEXTLINE(readability-identifier-naming)
   static_assert(IGL_COLOR_ATTACHMENTS_MAX <= 8, "SubpassDesc masks are 8 bits wide");

@@ -517,6 +517,10 @@ uint32_t Texture::getNumMipLevels() const {
   return desc_.numMipLevels;
 }
 
+void* Texture::getMapMemoryAddress() const {
+  return NULL;
+}
+
 Result Texture::checkMipmapSupport() const {
   using CapabilityBits = ICapabilities::TextureFormatCapabilityBits;
   const TextureFormatProperties& props = getProperties();

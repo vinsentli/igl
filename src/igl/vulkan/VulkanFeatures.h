@@ -293,7 +293,7 @@ class VulkanFeatures final {
     VkBaseOutStructure* structure;
     size_t size;
   };
-  [[nodiscard]] std::array<FeatureStructure, 24> featureStructures() noexcept;
+  [[nodiscard]] std::array<FeatureStructure, 26> featureStructures() noexcept;
   [[nodiscard]] VkBaseOutStructure* requestedFeatureStructure(FeatureRequest& request) noexcept;
 };
 

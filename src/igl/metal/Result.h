@@ -8,7 +8,7 @@
 #pragma once
 
 #import <Foundation/NSError.h>
-#include <igl/IGL.h>
+#include <igl/Common.h>
 
 namespace igl::metal {
 

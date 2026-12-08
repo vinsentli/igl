@@ -66,7 +66,7 @@ class TimestampQuerySet final {
   [[nodiscard]] bool pollAll() const;
   /// Timestamps in nanoseconds of the newest completed resolve; queries not written in its cycle
   /// are 0.
-  [[nodiscard]] std::span<const uint64_t> getTimestamps() const;
+  [[nodiscard]] std::vector<uint64_t> getTimestamps() const;
 
  private:
   struct Readback;

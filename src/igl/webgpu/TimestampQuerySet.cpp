@@ -194,7 +194,7 @@ bool TimestampQuerySet::pollAll() const {
   return poll() && mapped_.empty();
 }
 
-std::span<const uint64_t> TimestampQuerySet::getTimestamps() const {
+std::vector<uint64_t> TimestampQuerySet::getTimestamps() const {
   if (!completed_) {
     return {};
   }

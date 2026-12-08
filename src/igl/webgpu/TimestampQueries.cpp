@@ -78,7 +78,7 @@ TimestampQueryResult TimestampQueries::getElapsedNanosResult(uint32_t slotIndex)
   if (!queries_->pollAll()) {
     return {};
   }
-  const std::span<const uint64_t> timestamps = queries_->getTimestamps();
+  const std::vector<uint64_t> timestamps = queries_->getTimestamps();
   const size_t end = 2 * size_t{slotIndex} + 1;
   if (end >= timestamps.size()) {
     return {};
@@ -100,7 +100,7 @@ uint64_t TimestampQueries::getStartNanos(uint32_t slotIndex) const {
   if (!queries_->pollAll()) {
     return 0;
   }
-  const std::span<const uint64_t> timestamps = queries_->getTimestamps();
+  const std::vector<uint64_t> timestamps = queries_->getTimestamps();
   const size_t index = 2 * size_t{slotIndex};
   return index + 1 < timestamps.size() ? timestamps[index] : 0;
 }
@@ -109,7 +109,7 @@ uint64_t TimestampQueries::getEndNanos(uint32_t slotIndex) const {
   if (!queries_->pollAll()) {
     return 0;
   }
-  const std::span<const uint64_t> timestamps = queries_->getTimestamps();
+  const std::vector<uint64_t> timestamps = queries_->getTimestamps();
   const size_t index = 2 * size_t{slotIndex} + 1;
   return index < timestamps.size() ? timestamps[index] : 0;
 }
@@ -118,7 +118,7 @@ uint64_t TimestampQueries::getFrameElapsedNanos() const {
   if (!queries_->pollAll()) {
     return 0;
   }
-  const std::span<const uint64_t> timestamps = queries_->getTimestamps();
+  const std::vector<uint64_t> timestamps = queries_->getTimestamps();
   uint64_t begin = std::numeric_limits<uint64_t>::max();
   uint64_t end = 0;
   for (size_t i = 0; i + 1 < timestamps.size(); i += 2) {

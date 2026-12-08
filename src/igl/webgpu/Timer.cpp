@@ -66,7 +66,7 @@ uint64_t Timer::getElapsedTimeNanos() const {
   if (!queries_->poll()) {
     return 0;
   }
-  const std::span<const uint64_t> timestamps = queries_->getTimestamps();
+  const std::vector<uint64_t> timestamps = queries_->getTimestamps();
   uint64_t begin = std::numeric_limits<uint64_t>::max();
   uint64_t end = 0;
   // Passes the GPU skipped (empty compute passes on Metal) leave both queries 0.

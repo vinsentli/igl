@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <optional>
 #include <webgpu/webgpu.h>
-#include <igl/Config.h>
+#include <igl/IGLConfig.h>
 #include <igl/IGLFolly.h>
 #include <igl/webgpu/Common.h>
 #include <igl/webgpu/UniformArena.h>
@@ -152,6 +152,7 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   case DeviceFeatures::Multiview:
   case DeviceFeatures::MultiViewMultisample:
   case DeviceFeatures::MultiviewSubpasses:
+  case DeviceFeatures::ProgramBinary:
   case DeviceFeatures::ReadWriteFramebuffer:
   case DeviceFeatures::ShaderTextureLodExt:
   case DeviceFeatures::SRGBSwapchain:
@@ -162,6 +163,8 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   case DeviceFeatures::TextureBindless:
   case DeviceFeatures::TextureExternalImage:
   case DeviceFeatures::TextureFormatRGB:
+  case DeviceFeatures::TextureCompressionAstc:
+  case DeviceFeatures::TextureCompressionRuntime:
   case DeviceFeatures::UpdateBuffer:
     return false;
   case DeviceFeatures::MemorylessAttachments:
@@ -192,6 +195,13 @@ bool DeviceFeatureSet::getFeatureLimits(DeviceFeatureLimits featureLimits, size_
     return true;
   case DeviceFeatureLimits::ShaderStorageBufferOffsetAlignment:
     result = limits_.minStorageBufferOffsetAlignment;
+    return true;
+  case DeviceFeatureLimits::MaxAnisotropicFiltering://TODO:vinsentli
+  case DeviceFeatureLimits::MaxVertexShaderStorageBlocks://TODO:vinsentli
+  case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks://TODO:vinsentli
+  case DeviceFeatureLimits::MaxComputeShaderStorageBlocks://TODO:vinsentli
+    //TODO:vinsentli
+    result = 1;
     return true;
   case DeviceFeatureLimits::MaxTextureDimension1D2D:
     result = std::min(limits_.maxTextureDimension1D, limits_.maxTextureDimension2D);

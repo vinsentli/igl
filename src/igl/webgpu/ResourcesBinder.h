@@ -185,6 +185,7 @@ class ResourcesBinder final {
                                         SampleClasses classes,
                                         std::vector<BindGroupCache::Entry>& outEntries);
   [[nodiscard]] Result makeBufferGroup(const PipelineLayoutSource& pipeline,
+                                       uint32_t group,
                                        std::vector<BindGroupCache::Entry>& outEntries,
                                        std::vector<uint32_t>& outDynamicOffsets);
   [[nodiscard]] Result makeStorageTextureGroup(const PipelineLayoutSource& pipeline,

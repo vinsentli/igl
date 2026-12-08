@@ -125,7 +125,8 @@ SubmitHandle CommandQueue::submit(const ICommandBuffer& commandBuffer, bool endO
     if ((currentCommandBuffer + 1) == kIGLMetalBeginCommandBufferToCapture) {
       // Start capturing one command buffer earlier
       startCapture(value_);
-    } else if (std::cmp_greater_equal(currentCommandBuffer, kIGLMetalEndCommandBufferToCapture)) {
+    } else if (static_cast<int64_t>(currentCommandBuffer) >=
+               static_cast<int64_t>(kIGLMetalEndCommandBufferToCapture)) {
       stopCapture();
     }
     ++currentCommandBuffer;

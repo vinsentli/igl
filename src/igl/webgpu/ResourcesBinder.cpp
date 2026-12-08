@@ -358,10 +358,11 @@ Result ResourcesBinder::makeTextureGroup(const PipelineLayoutSource& pipeline,
 }
 
 Result ResourcesBinder::makeBufferGroup(const PipelineLayoutSource& pipeline,
+                                        uint32_t group,
                                         std::vector<BindGroupCache::Entry>& outEntries,
                                         std::vector<uint32_t>& outDynamicOffsets) {
   const WGPULimits& limits = features_.getLimits();
-  for (const PipelineBinding& binding : pipeline.getBindings().groups[kBufferGroup]) {
+  for (const PipelineBinding& binding : pipeline.getBindings().groups[group]) {
     const WgslBinding& declaration = binding.declaration;
     const bool isUniform = declaration.kind == WgslBindingKind::UniformBuffer;
     const uint64_t maxBindingSize = isUniform ? limits.maxUniformBufferBindingSize
@@ -572,8 +573,9 @@ Result ResourcesBinder::flush(void* IGL_NONNULL pass,
     case kTextureGroup:
       result = makeTextureGroup(pipeline, classes, entries);
       break;
+    case kGlobalBufferGroup:
     case kBufferGroup:
-      result = makeBufferGroup(pipeline, entries, dynamicOffsets);
+      result = makeBufferGroup(pipeline, group, entries, dynamicOffsets);
       break;
     case kStorageTextureGroup:
       result = makeStorageTextureGroup(pipeline, entries);
@@ -604,11 +606,13 @@ Result ResourcesBinder::flush(void* IGL_NONNULL pass,
       textures_[unit]->recordUse(serial);
     }
   }
-  for (const PipelineBinding& binding : bindings.groups[kBufferGroup]) {
-    const uint32_t index = binding.declaration.binding;
-    if (index < buffers_.size() && buffers_[index].buffer != nullptr) {
-      buffers_[index].buffer->recordUse(serial,
-                                        binding.declaration.kind == WgslBindingKind::StorageBuffer);
+  for (uint32_t group : {kGlobalBufferGroup, kBufferGroup}) {
+    for (const PipelineBinding& binding : bindings.groups[group]) {
+      const uint32_t index = binding.declaration.binding;
+      if (index < buffers_.size() && buffers_[index].buffer != nullptr) {
+        buffers_[index].buffer->recordUse(serial,
+                                          binding.declaration.kind == WgslBindingKind::StorageBuffer);
+      }
     }
   }
   for (const PipelineBinding& binding : bindings.groups[kStorageTextureGroup]) {

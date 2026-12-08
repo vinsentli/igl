@@ -70,7 +70,7 @@ class RenderCommandEncoder final : public IRenderCommandEncoder {
                         IBuffer& buffer,
                         size_t bufferOffset,
                         size_t attributeStride) override;
-  void bindIndexBuffer(IBuffer& buffer, IndexFormat format, size_t bufferOffset) override;
+  void bindIndexBuffer(IBuffer& buffer, IndexFormat format, size_t bufferOffset, bool bindVAO) override;
   void bindBytes(size_t index, uint8_t bindTarget, const void* data, size_t length) override;
   void bindPushConstants(const void* data, size_t length, size_t offset) override;
   void bindSamplerState(size_t index,

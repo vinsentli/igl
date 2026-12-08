@@ -56,6 +56,8 @@ Result checkConvention(const WgslBinding& binding) {
                       std::to_string(binding.binding) + ") " + binding.name + ": " + what);
   };
   switch (binding.group) {
+  case kGlobalBufferGroup:
+    return Result();
   case kTextureGroup:
     if (binding.binding >= 2 * kMaxTextureUnits) {
       return violation("texture units are 0-15 (bindings 0-31)");
@@ -85,7 +87,7 @@ Result checkConvention(const WgslBinding& binding) {
                ? Result()
                : violation("push constants are at most 128 bytes");
   default:
-    return violation("the WebGPU backend uses bind groups 0-3");
+    return violation("the WebGPU backend uses bind groups 0-4");
   }
 }
 

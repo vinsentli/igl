@@ -406,7 +406,7 @@ const void* VulkanFeatures::feature(VkStructureType type) const noexcept {
   return nullptr;
 }
 
-std::array<VulkanFeatures::FeatureStructure, 24> VulkanFeatures::featureStructures() noexcept {
+std::array<VulkanFeatures::FeatureStructure, 26> VulkanFeatures::featureStructures() noexcept {
   const auto entry = [](auto& feature) {
     return FeatureStructure{.structure = reinterpret_cast<VkBaseOutStructure*>(&feature),
                             .size = sizeof(feature)};
@@ -415,6 +415,7 @@ std::array<VulkanFeatures::FeatureStructure, 24> VulkanFeatures::featureStructur
           entry(featuresSamplerYcbcrConversion),
           entry(featuresShaderDrawParameters),
           entry(featuresMultiview),
+          entry(featuresMemoryReport),
           entry(featuresIndexTypeUint8),
           entry(featuresSynchronization2),
           entry(featuresTimelineSemaphore),
@@ -434,7 +435,8 @@ std::array<VulkanFeatures::FeatureStructure, 24> VulkanFeatures::featureStructur
           entry(featuresTextureCompressionAstcHdr),
           entry(featuresExtendedDynamicState),
           entry(featuresExtendedDynamicState2),
-          entry(featuresShaderIntegerDotProduct)};
+          entry(featuresShaderIntegerDotProduct),
+          entry(featuresImageCompressionControl)};
 }
 
 VkBaseOutStructure* VulkanFeatures::requestedFeatureStructure(FeatureRequest& request) noexcept {
@@ -677,6 +679,9 @@ void VulkanFeatures::assembleFeatureChain(const VulkanContextConfig& contextConf
   for (const auto& feature : featureStructures()) {
     feature.structure->pNext = nullptr;
   }
+#ifndef NDEBUG
+  deviceMemoryReportCreateInfo.pNext = nullptr;
+#endif
 
   // Add the required and optional features to the VkPhysicalDeviceFetaures2_
   ivkAddNext(&vkPhysicalDeviceFeatures2, &featuresSamplerYcbcrConversion);

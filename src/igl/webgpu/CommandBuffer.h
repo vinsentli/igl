@@ -59,7 +59,8 @@ class CommandBuffer final : public ICommandBuffer,
                            IBuffer& dst,
                            uint64_t dstOffset,
                            uint32_t level,
-                           uint32_t layer) override;
+                           uint32_t layer,
+                           ImageAspectFlags aspect) override;
 
   [[nodiscard]] Device& getDevice() const noexcept {
     return device_;

@@ -47,7 +47,7 @@ class SamplerState final : public ISamplerState {
   [[nodiscard]] bool isComparison() const noexcept {
     return isComparison_;
   }
-  [[nodiscard]] uint64_t getSamplerId() const noexcept {
+  [[nodiscard]] uint64_t getSamplerId() const noexcept override {
     return samplerId_;
   }
 
