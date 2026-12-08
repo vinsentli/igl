@@ -409,6 +409,25 @@ TextureFormatProperties TextureFormatProperties::fromTextureFormat(TextureFormat
   IGL_UNREACHABLE_RETURN(TextureFormatProperties{})
 }
 
+namespace {
+
+// Size arithmetic that returns the largest size_t instead of wrapping around.
+constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+
+constexpr size_t multiplySaturated(size_t a, size_t b) noexcept {
+  return a != 0 && b > kMaxSize / a ? kMaxSize : a * b;
+}
+
+constexpr size_t addSaturated(size_t a, size_t b) noexcept {
+  return b > kMaxSize - a ? kMaxSize : a + b;
+}
+
+constexpr size_t numBlocks(uint32_t texels, uint8_t blockSize, uint8_t minBlocks) noexcept {
+  return std::max<size_t>(texels / blockSize + (texels % blockSize != 0 ? 1 : 0), minBlocks);
+}
+
+} // namespace
+
 // NOLINTNEXTLINE(misc-no-recursion)
 uint32_t TextureFormatProperties::getRows(TextureRangeDesc range) const noexcept {
   IGL_PROFILER_FUNCTION();
@@ -470,17 +489,18 @@ size_t TextureFormatProperties::getBytesPerLayer(TextureRangeDesc range,
     return 0;
   }
   if (isCompressed()) {
-    const uint32_t widthInBlocks =
-        std::max((texWidth + blockWidth - 1) / blockWidth, static_cast<uint32_t>(minBlocksX));
-    const uint32_t heightInBlocks =
-        std::max((texHeight + blockHeight - 1) / blockHeight, static_cast<uint32_t>(minBlocksY));
-    const uint32_t depthInBlocks =
-        std::max((texDepth + blockDepth - 1) / blockDepth, static_cast<uint32_t>(minBlocksZ));
-    const uint32_t widthBytes = std::max(bytesPerRow, widthInBlocks * bytesPerBlock);
-    return texFaces * widthBytes * heightInBlocks * depthInBlocks;
+    const size_t widthInBlocks = numBlocks(texWidth, blockWidth, minBlocksX);
+    const size_t heightInBlocks = numBlocks(texHeight, blockHeight, minBlocksY);
+    const size_t depthInBlocks = numBlocks(texDepth, blockDepth, minBlocksZ);
+    const size_t widthBytes =
+        std::max<size_t>(bytesPerRow, multiplySaturated(widthInBlocks, bytesPerBlock));
+    return multiplySaturated(
+        multiplySaturated(multiplySaturated(texFaces, widthBytes), heightInBlocks), depthInBlocks);
   } else {
-    const uint32_t widthBytes = std::max(bytesPerRow, texWidth * bytesPerBlock);
-    return texFaces * widthBytes * texHeight * texDepth;
+    const size_t widthBytes =
+        std::max<size_t>(bytesPerRow, multiplySaturated(texWidth, bytesPerBlock));
+    return multiplySaturated(multiplySaturated(multiplySaturated(texFaces, widthBytes), texHeight),
+                             texDepth);
   }
 }
 
@@ -495,9 +515,9 @@ size_t TextureFormatProperties::getBytesPerRange(TextureRangeDesc range,
 
   size_t bytes = 0;
   for (size_t i = 0; i < range.numMipLevels; ++i) {
-    bytes +=
-        getBytesPerLayer(range.atMipLevel(static_cast<uint32_t>(range.mipLevel + i)), bytesPerRow) *
-        range.numLayers;
+    const size_t layerBytes =
+        getBytesPerLayer(range.atMipLevel(static_cast<uint32_t>(range.mipLevel + i)), bytesPerRow);
+    bytes = addSaturated(bytes, multiplySaturated(layerBytes, range.numLayers));
   }
 
   return bytes;
@@ -642,6 +662,33 @@ Result ITexture::validateRange(const TextureRangeDesc& range) const noexcept {
       range.mipLevel > texMipLevels - range.numMipLevels ||
       range.face > texFaces - range.numFaces) {
     return Result{Result::Code::ArgumentOutOfRange, "range dimensions exceed texture dimensions"};
+  }
+
+  // A range that fits its first mip level can end past the edge of a smaller one: atMipLevel()
+  // halves the origin and the size, and keeps the size at least 1.
+  for (uint32_t mipLevel = range.mipLevel; mipLevel < range.mipLevel + range.numMipLevels;
+       ++mipLevel) {
+    const TextureRangeDesc mipRange = range.atMipLevel(mipLevel);
+    const uint32_t mipWidth = std::max(dimensions.width >> mipLevel, 1u);
+    const uint32_t mipHeight = std::max(dimensions.height >> mipLevel, 1u);
+    const uint32_t mipDepth = std::max(dimensions.depth >> mipLevel, 1u);
+    if (mipRange.width > mipWidth || mipRange.height > mipHeight || mipRange.depth > mipDepth ||
+        mipRange.x > mipWidth - mipRange.width || mipRange.y > mipHeight - mipRange.height ||
+        mipRange.z > mipDepth - mipRange.depth) {
+      return Result{Result::Code::ArgumentOutOfRange,
+                    "range exceeds the dimensions of a mip level"};
+    }
+    if (properties_.isCompressed() &&
+        (mipRange.x % properties_.blockWidth != 0 || mipRange.y % properties_.blockHeight != 0 ||
+         mipRange.z % properties_.blockDepth != 0 ||
+         (mipRange.width % properties_.blockWidth != 0 &&
+          mipRange.x + mipRange.width != mipWidth) ||
+         (mipRange.height % properties_.blockHeight != 0 &&
+          mipRange.y + mipRange.height != mipHeight) ||
+         (mipRange.depth % properties_.blockDepth != 0 &&
+          mipRange.z + mipRange.depth != mipDepth))) {
+      return Result{Result::Code::ArgumentInvalid, "range must cover whole texture blocks"};
+    }
   }
 
   return Result{};

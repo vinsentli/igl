@@ -34,10 +34,8 @@ class CommandQueue final : public ICommandQueue {
   IGL_INLINE id<MTLCommandQueue> get() const {
     return value_;
   }
-    
-  Device& getDevice() {
-    return device_;
-  }
+
+  Device& getDevice();
 
  private:
   void startCapture(id<MTLCommandQueue> queue);
@@ -51,5 +49,9 @@ class CommandQueue final : public ICommandQueue {
   // at the start of the next frame (in createCommandBuffer) instead of at frame end.
   bool frameBoundaryPending_ = false;
 };
+
+inline Device& CommandQueue::getDevice() {
+  return device_;
+}
 
 } // namespace igl::metal

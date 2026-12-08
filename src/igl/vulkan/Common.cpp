@@ -505,6 +505,7 @@ VkColorSpaceKHR colorSpaceToVkColorSpace(ColorSpace colorSpace) {
   case ColorSpace::BT709Linear:
     return VkColorSpaceKHR::VK_COLOR_SPACE_BT709_LINEAR_EXT;
   case ColorSpace::BT709Nonlinear:
+  case ColorSpace::CoreMedia709Nonlinear:
     return VkColorSpaceKHR::VK_COLOR_SPACE_BT709_NONLINEAR_EXT;
   case ColorSpace::BT2020Linear:
     return VkColorSpaceKHR::VK_COLOR_SPACE_BT2020_LINEAR_EXT;
@@ -603,6 +604,12 @@ uint32_t getVkLayer(TextureType type, uint32_t face, uint32_t layer) {
 
 TextureRangeDesc atVkLayer(TextureType type, const TextureRangeDesc& range, uint32_t vkLayer) {
   return type == TextureType::Cube ? range.atFace(vkLayer) : range.atLayer(vkLayer);
+}
+
+uint32_t getBufferRowLength(const TextureFormatProperties& properties, uint32_t bytesPerRow) {
+  IGL_DEBUG_ASSERT(properties.bytesPerBlock != 0);
+  IGL_DEBUG_ASSERT(bytesPerRow % properties.bytesPerBlock == 0);
+  return bytesPerRow / properties.bytesPerBlock * properties.blockWidth;
 }
 
 void transitionToGeneral(VkCommandBuffer cmdBuf, ITexture* texture) {

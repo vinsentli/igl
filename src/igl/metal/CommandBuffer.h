@@ -63,9 +63,7 @@ class CommandBuffer final : public ICommandBuffer,
   //@tencent only
   void * getImpl() override { return (__bridge void *)value_;}
 
-  Device& device() {
-    return device_;
-  }
+  Device& device();
 
  private:
   Device& device_;
@@ -73,5 +71,9 @@ class CommandBuffer final : public ICommandBuffer,
 
   friend class CommandQueue;
 };
+
+inline Device& CommandBuffer::device() {
+  return device_;
+}
 
 } // namespace igl::metal
