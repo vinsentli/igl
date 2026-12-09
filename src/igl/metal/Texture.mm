@@ -552,7 +552,7 @@ MTLTextureUsage Texture::toMTLTextureUsage(TextureDesc::TextureUsage usage) {
   return result;
 }
 
-MTLTextureType Texture::convertType(TextureType value, size_t numSamples, TextureDesc::TextureUsage usage) {
+MTLTextureType Texture::convertType(TextureType value, size_t numSamples) {
   IGL_DEBUG_ASSERT(value != TextureType::Invalid && value != TextureType::ExternalImage);
 
   switch (value) {

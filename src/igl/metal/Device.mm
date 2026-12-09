@@ -532,7 +532,7 @@ std::shared_ptr<ITexture> Device::createTexture( // NOLINT(bugprone-exception-es
   };
 
   MTLTextureDescriptor* metalDesc = [MTLTextureDescriptor new];
-  metalDesc.textureType = Texture::convertType(sanitized.type, sanitized.numSamples, sanitized.usage);
+  metalDesc.textureType = Texture::convertType(sanitized.type, sanitized.numSamples);
   metalDesc.pixelFormat = Texture::textureFormatToMTLPixelFormat(sanitized.format);
   if (metalDesc.pixelFormat == MTLPixelFormatInvalid) {
     Result::setResult(
