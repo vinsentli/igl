@@ -269,6 +269,16 @@ endif()
 
 target_compile_definitions(IGLLibrary PUBLIC "IGL_CMAKE_BUILD=1")
 
+#内部修改后，为适配单元测试而添加============begin
+target_compile_definitions(IGLLibrary PUBLIC "__IGL_INNER_USER__=")
+
+set(IGL_COMPAT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
+file(MAKE_DIRECTORY "${IGL_COMPAT_INCLUDE_DIR}/igl")
+file(WRITE "${IGL_COMPAT_INCLUDE_DIR}/igl/Config.h" "#pragma once\n#include <igl/IGLConfig.h>\n")
+file(WRITE "${IGL_COMPAT_INCLUDE_DIR}/igl/Assert.h" "#pragma once\n#include <igl/IGLAssert.h>\n")
+target_include_directories(IGLLibrary PUBLIC "${IGL_COMPAT_INCLUDE_DIR}")
+#内部修改后，为适配单元测试而添加============end
+
 include_directories(.)
 
 # Enable CTest at top-level when tests are requested so `ctest` can discover tests

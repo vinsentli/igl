@@ -63,7 +63,10 @@ endif()
 
 add_library(IGLOpenGL ${IGLBuildType} ${SRC_FILES} ${HEADER_FILES})
 
-# target_link_libraries(IGLOpenGL PRIVATE IGLLibrary)
+# 为单元测试添加依赖
+if(IGL_WITH_TESTS)
+  target_link_libraries(IGLOpenGL PRIVATE IGLLibrary)
+endif()
 
 if(IGL_WITH_TRACY)
   add_definitions("-DIGL_WITH_TRACY=1")

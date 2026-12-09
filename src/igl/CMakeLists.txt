@@ -27,7 +27,7 @@ if(ANDROID)
 endif()
 
 set(IGLBuildType OBJECT)
-if (OS_MACOS)
+if(OS_MACOS OR IGL_WITH_TESTS)
   set(IGLBuildType STATIC)
 endif()
 add_library(IGLLibrary ${IGLBuildType} ${SRC_FILES} ${HEADER_FILES})
@@ -63,9 +63,10 @@ endif()
 
 if(IGL_WITH_VULKAN)
   add_subdirectory(vulkan)
-  if (IGL_USE_GLSLANG)
-    add_subdirectory(glslang)
-  endif ()
+endif()
+
+if((IGL_WITH_VULKAN AND IGL_USE_GLSLANG) OR IGL_WITH_TESTS)
+  add_subdirectory(glslang)
 endif()
 
 if(IGL_WITH_METAL)
