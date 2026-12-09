@@ -221,9 +221,17 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
     }
 
     ctx.present();
+    if (!cmdBuffer->reusable_ && !submitHandle.empty() &&
+        ctx.immediate_->lastSubmitResult_ == VK_SUCCESS) {
+      cmdBuffer->acceptedSubmitHandle_ = submitHandle;
+    }
     return finishCommandBuffer(submitHandle);
   } else {
     const auto submitHandle = ctx.immediate_->submit(*cmdBuffer->wrapper_);
+    if (!cmdBuffer->reusable_ && !submitHandle.empty() &&
+        ctx.immediate_->lastSubmitResult_ == VK_SUCCESS) {
+      cmdBuffer->acceptedSubmitHandle_ = submitHandle;
+    }
     return finishCommandBuffer(submitHandle);
   }
 #endif
