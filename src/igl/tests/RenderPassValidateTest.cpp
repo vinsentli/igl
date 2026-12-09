@@ -75,6 +75,10 @@ class FakeTexture final : public ITexture {
     return nullptr;
   }
 
+  [[nodiscard]] void* getMapMemoryAddress() const override {
+    return nullptr;
+  }
+
   [[nodiscard]] const base::AttachmentInteropDesc& getDesc() const override {
     return desc_;
   }

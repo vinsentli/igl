@@ -33,7 +33,7 @@ ShaderProgram::ShaderProgram(igl::IDevice& device,
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   igl::Result result;
   shaderStages_ = igl::ShaderStagesCreator::fromRenderModules(
-      device, std::move(vertexShader), std::move(fragmentShader), &result);
+      device, std::move(vertexShader), std::move(fragmentShader), 0, {}, &result);
   CHECK_RESULT(result, outResult);
   init(device, std::move(vis), outResult);
 }

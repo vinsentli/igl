@@ -193,6 +193,9 @@ class RecordingDevice final : public IDevice {
   [[nodiscard]] void* IGL_NULLABLE getNativeDevice() const final {
     return nullptr;
   }
+  [[nodiscard]] std::string getDeviceName() const final {
+    return delegate_ != nullptr ? delegate_->getDeviceName() : "RecordingDevice";
+  }
 
  private:
   class NullPlatformDevice final : public IPlatformDevice {

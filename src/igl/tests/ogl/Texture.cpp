@@ -198,7 +198,7 @@ TEST_F(TextureOGLTest, Depth32Formats) {
     SCOPED_TRACE(testCase.name);
     FormatContext context;
     auto& features = const_cast<opengl::DeviceFeatureSet&>(context.deviceFeatures());
-    features.initializeVersion(testCase.version);
+    features.initializeVersion(testCase.version, {}, {});
     features.initializeExtensions(testCase.extensions, {});
     opengl::Texture::FormatDescGL formatDesc;
     ASSERT_TRUE(opengl::Texture::toFormatDescGL(
