@@ -1,10 +1,6 @@
-/build_ios
-/build_mac
 /build/android/.idea/*
 .idea
 .vscode
-build_cmake/
-build_ios/
-build_mac/
+build_*/
 cmake-build-debug/
 src/igl/tests/build/
