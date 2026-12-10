@@ -106,23 +106,17 @@ Buffer::Buffer(id<MTLBuffer> value,
   bufferType_(bufferType),
   sizeInBytes_(sizeInBytes) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
-  my_buffer_ =  value;
-//  mtlBuffers_.push_back(value);
+  mtlBuffers_.push_back(value);
 }
 
 Result Buffer::upload(const void* data, const BufferRange& range) {
   IGL_PROFILER_FUNCTION();
-//  return ::upload(mtlBuffers_, 0, data, range, resourceOptions_, acceptedApiHints_);
-    
-  void* contents = [my_buffer_ contents];
-  memcpy((char*)contents + range.offset, data, range.size);
-  return igl::Result();
+  return ::upload(mtlBuffers_, 0, data, range, resourceOptions_, acceptedApiHints_);
 }
 
 void* Buffer::map(const BufferRange& range, Result* outResult) {
   IGL_PROFILER_FUNCTION();
-//  return ::map(mtlBuffers_, 0, range, outResult, resourceOptions_);
-  return static_cast<uint8_t*>(my_buffer_.contents) + range.offset;
+  return ::map(mtlBuffers_, 0, range, outResult, resourceOptions_);
 }
 
 void Buffer::unmap() {}
@@ -154,8 +148,7 @@ ResourceStorage Buffer::storage() const noexcept {
 }
 
 size_t Buffer::getSizeInBytes() const {
-  //TODO:vinsentli
-  return sizeInBytes_ != 0 ? sizeInBytes_ : [my_buffer_ length];
+  return sizeInBytes_ != 0 ? sizeInBytes_ : [mtlBuffers_[0] length];
 }
 
 uint64_t Buffer::gpuAddress(size_t /*offset*/) const {
