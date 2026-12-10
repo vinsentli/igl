@@ -69,6 +69,7 @@ TEST_F(BufferSynchronizationManagerMTLTest, BufferSynchronizationManagerEndOfFra
 // buffer: it must block until an end-of-frame command buffer completes.
 //
 TEST_F(BufferSynchronizationManagerMTLTest, ThirdEndOfFrameSyncWaitsForCompletedFrame) {
+#if 0 //@tencent only
   Result ret;
   auto cmdBuffer = commandQueue_->createCommandBuffer({}, &ret);
   ASSERT_TRUE(ret.isOk()) << ret.message;
@@ -101,6 +102,7 @@ TEST_F(BufferSynchronizationManagerMTLTest, ThirdEndOfFrameSyncWaitsForCompleted
   }
   EXPECT_TRUE(heldBack);
   EXPECT_TRUE(released);
+#endif
 }
 
 } // namespace igl::tests

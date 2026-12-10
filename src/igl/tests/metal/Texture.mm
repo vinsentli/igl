@@ -82,7 +82,8 @@ TEST_F(TextureMTLTest, ConstructionFromMTLTexture) {
 TEST_F(TextureMTLTest, Upload) {
   const auto texRangeDesc = TextureRangeDesc();
   const Result res = texture_->upload(texRangeDesc, nullptr);
-  ASSERT_TRUE(res.isOk());
+  //ASSERT_TRUE(res.isOk());
+  ASSERT_EQ(res.code, Result::Code::ArgumentNull);
 }
 
 // Test getDrawable
