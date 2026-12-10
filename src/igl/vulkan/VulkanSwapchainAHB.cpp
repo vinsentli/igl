@@ -7,6 +7,8 @@
 
 #include "VulkanSwapchainAHB.h"
 
+#if !USE_DEFAULT_SWAPCHAIN
+
 #include <android/hardware_buffer.h>
 #include <igl/android/NativeHWBuffer.h>
 #include <igl/vulkan/Common.h>
@@ -27,8 +29,6 @@
 #endif
 
 namespace igl::vulkan {
-
-#if !USE_DEFAULT_SWAPCHAIN
 
 ApplyThread::ApplyThread() {
   thread_ = std::thread([this] { run(); });
@@ -460,6 +460,6 @@ void VulkanSwapchain::printFileDescriptorCount() const {
 #endif
 }
 
-#endif
-
 } // namespace igl::vulkan
+
+#endif

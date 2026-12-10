@@ -31,9 +31,12 @@ if(ANDROID)
   list(APPEND HEADER_FILES ${ANDROID_HEADER_FILES})
 endif()
 
-add_library(IGLVulkan OBJECT ${SRC_FILES} ${HEADER_FILES})
-
-#target_link_libraries(IGLVulkan PRIVATE IGLLibrary)
+if(IGL_WITH_TESTS)
+  add_library(IGLVulkan ${SRC_FILES} ${HEADER_FILES})
+  target_link_libraries(IGLVulkan PRIVATE IGLLibrary)
+else()
+  add_library(IGLVulkan OBJECT ${SRC_FILES} ${HEADER_FILES})
+endif()
 
 igl_set_cxxstd(IGLVulkan 17)
 igl_set_folder(IGLVulkan "IGL")

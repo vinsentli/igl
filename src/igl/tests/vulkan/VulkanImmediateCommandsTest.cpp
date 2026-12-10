@@ -434,7 +434,7 @@ class VulkanImmediateCommandsTest : public ::testing::Test {
       vulkan::VulkanImmediateCommands& commands,
       const vulkan::VulkanImmediateCommands::CommandBufferWrapper& wrapper,
       VkSemaphore semaphore) {
-    return commands.submit(wrapper, semaphore);
+    return commands.submit(wrapper, semaphore, VK_NULL_HANDLE);
   }
 };
 

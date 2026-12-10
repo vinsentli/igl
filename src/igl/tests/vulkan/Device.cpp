@@ -352,6 +352,7 @@ TEST_F(DeviceVulkanTest, ImageCopyAlignmentIncludesMultiplanarFormats) {
 }
 
 TEST_F(DeviceVulkanTest, UpdateGlslangResource) {
+#if IGL_USE_GLSLANG
   const vulkan::VulkanContext& ctx =
       static_cast<const vulkan::Device*>(iglDev_.get())->getVulkanContext();
 
@@ -400,6 +401,7 @@ TEST_F(DeviceVulkanTest, UpdateGlslangResource) {
   ASSERT_EQ(res.max_cull_distances, static_cast<int>(props.limits.maxCullDistances));
   ASSERT_EQ(res.max_combined_clip_and_cull_distances,
             static_cast<int>(props.limits.maxCombinedClipAndCullDistances));
+#endif            
 }
 
 namespace {

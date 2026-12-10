@@ -17,7 +17,7 @@
 #if !defined(VK_NO_PROTOTYPES)
 #define VK_NO_PROTOTYPES
 #endif // !defined(VK_NO_PROTOTYPES)
-#include "vulkan_v1.3/vulkan.h"
+#include "vulkan/vulkan.h"
 #include <igl/TimestampQueries.h>
 
 namespace igl::vulkan {

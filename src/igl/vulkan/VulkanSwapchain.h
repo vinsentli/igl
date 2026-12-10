@@ -16,7 +16,11 @@
 #include <igl/vulkan/VulkanImageView.h>
 #include <igl/vulkan/VulkanTexture.h>
 
+#if IGL_PLATFORM_ANDROID
 #define USE_DEFAULT_SWAPCHAIN 0
+#else
+#define USE_DEFAULT_SWAPCHAIN 1
+#endif
 
 namespace igl::vulkan {
 

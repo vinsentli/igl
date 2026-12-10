@@ -372,6 +372,7 @@ TEST_F(AddNextTest, NullArgumentsAreNoop) {
   EXPECT_EQ(node.pNext, nullptr);
 }
 
+#if IGL_USE_GLSLANG
 // ivkUpdateGlslangResource *******************************
 class UpdateGlslangResourceTest : public ::testing::Test {};
 
@@ -434,6 +435,7 @@ TEST_F(UpdateGlslangResourceTest, NullArgumentsAreNoop) {
   ivkUpdateGlslangResource(&res, nullptr, nullptr);
   EXPECT_EQ(res.max_vertex_attribs, 7);
 }
+#endif
 
 // ivkCreateDevice *******************************
 namespace {

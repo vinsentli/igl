@@ -498,7 +498,7 @@ TEST_F(VulkanFeaturesTest, EnableCommonDeviceExtensionsNoAvailableExtensions) {
   const vulkan::VulkanContextConfig config;
   vulkan::VulkanFeatures features(config);
 
-  features.enableCommonDeviceExtensions(config);
+  features.enableCommonDeviceExtensions(config, {}, {});
 
   EXPECT_FALSE(features.has_VK_EXT_index_type_uint8);
   EXPECT_FALSE(features.has_VK_KHR_timeline_semaphore);

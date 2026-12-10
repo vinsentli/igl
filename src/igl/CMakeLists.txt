@@ -35,7 +35,7 @@ add_library(IGLLibrary ${IGLBuildType} ${SRC_FILES} ${HEADER_FILES})
 target_include_directories(IGLLibrary PUBLIC "${IGL_ROOT_DIR}/src")
 target_include_directories(IGLLibrary PUBLIC "${IGL_ROOT_DIR}/third-party/deps/src/glm")
 
-if(NOT IGL_WITH_OPENGL)
+if((NOT IGL_WITH_OPENGL) AND (NOT IGL_WITH_OPENGLES))
   target_include_directories(IGLLibrary PUBLIC "${IGL_ROOT_DIR}/src/igl/opengl/util")
   target_sources(IGLLibrary PRIVATE opengl/util/TextureFormat.cpp opengl/util/TextureFormat.h)
 endif()
@@ -63,6 +63,9 @@ endif()
 
 if(IGL_WITH_VULKAN)
   add_subdirectory(vulkan)
+  if(IGL_WITH_TESTS)
+    target_link_libraries(IGLLibrary PUBLIC IGLVulkan)
+  endif()
 endif()
 
 if((IGL_WITH_VULKAN AND IGL_USE_GLSLANG) OR IGL_WITH_TESTS)

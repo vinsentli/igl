@@ -174,7 +174,9 @@ class PlatformDevice : public IPlatformDevice {
     nativeDepthTexture_ = nullptr;
   }
 
+#if defined(IGL_ANDROID_HWBUFFER_SUPPORTED)
   std::shared_ptr<AHardwareBufferFunctionTable> getFunctionTable() const { return funcTable_; }
+#endif
 
  protected:
   [[nodiscard]] bool isType(PlatformDeviceType t) const noexcept override {
