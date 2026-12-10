@@ -157,6 +157,7 @@ void RenderCommandAdapter::setVertexBuffer(Buffer& buffer,
 }
 
 void RenderCommandAdapter::setIndexBuffer(Buffer& buffer, bool bindVAO) {
+#if IGL_OPENGL_ES
   // 间接渲染(如glDrawElementsIndirect等)必须绑定一个非0的VAO，
   // 且须将Vertex Buffer, Index Buffer, Indirect Buffer绑定到VAO上。
   if (bindVAO) {
@@ -165,11 +166,14 @@ void RenderCommandAdapter::setIndexBuffer(Buffer& buffer, bool bindVAO) {
     }
     activeVAO_->bind();
   }
+#endif
   bindBufferWithShaderStorageBufferOverride(buffer, GL_ELEMENT_ARRAY_BUFFER);
+#if IGL_OPENGL_ES
   if (bindVAO) {
     IGL_DEBUG_ASSERT(activeVAO_);
     activeVAO_->unbind();
   }
+#endif
 }
 
 void RenderCommandAdapter::clearUniformBuffers() {
