@@ -113,7 +113,6 @@ enum class DeviceFeatures {
   MultiSampleResolve,
   Multiview,
   MultiViewMultisample,
-  ProgramBinary,
   PushConstants,
   ReadWriteFramebuffer,
   SamplerMinMaxLod,
@@ -135,8 +134,6 @@ enum class DeviceFeatures {
   TextureFloat,
   TextureFormatRG,
   TextureFormatRGB,
-  TextureCompressionAstc,
-  TextureCompressionRuntime,
   TextureHalfFloat,
   TextureNotPot,
   TexturePartialMipChain,
@@ -150,6 +147,10 @@ enum class DeviceFeatures {
   MemorylessAttachments,
   MultiviewSubpasses,
   UpdateBuffer,
+  //@tencent only 腾讯添加的统一放在后面，否则单元测试用例会失败。
+  ProgramBinary,
+  TextureCompressionAstc,
+  TextureCompressionRuntime,
 };
 // clang-format on
 
@@ -183,7 +184,6 @@ enum class DeviceRequirement {
  *
  * BufferAlignment                      Required byte alignment for buffer data
  * BufferNoCopyAlignment                Required byte alignment for no copy buffer data
- * MaxAnisotropicFiltering              Maximum number of samples for anisotropic filtering
  * MaxBindBytesBytes                    Maximum number of bytes that can be bound with bindBytes
  * MaxCubeMapDimension                  Maximum cube map dimensions
  * MaxFragmentUniformVectors            Maximum fragment uniform vectors
@@ -202,18 +202,18 @@ enum class DeviceRequirement {
  * MaxComputeWorkGroupInvocations       Maximum total compute work group invocations
  * MaxVertexInputAttributes             Maximum number of vertex input attributes
  * MaxColorAttachments                  Maximum number of color attachments (render targets)
- * MaxVertexShaderStorageBlocks         Maximum number of SSBOs usable in a vertex shader
- * MaxFragmentShaderStorageBlocks       Maximum number of SSBOs usable in a fragment shader
- * MaxComputeShaderStorageBlocks        Maximum number of SSBOs usable in a compute shader
  * MaxDescriptorHeapCbvSrvUav           Maximum CBV/SRV/UAV descriptors in shader-visible heap
  * (I-005) MaxDescriptorHeapSamplers            Maximum sampler descriptors in shader-visible heap
  * (I-005) MaxDescriptorHeapRtvs                Maximum RTV descriptors in CPU-visible heap (I-005)
  * MaxDescriptorHeapDsvs                Maximum DSV descriptors in CPU-visible heap (I-005)
+ * MaxAnisotropicFiltering              Maximum number of samples for anisotropic filtering
+ * MaxVertexShaderStorageBlocks         Maximum number of SSBOs usable in a vertex shader
+ * MaxFragmentShaderStorageBlocks       Maximum number of SSBOs usable in a fragment shader
+ * MaxComputeShaderStorageBlocks        Maximum number of SSBOs usable in a compute shader
  */
 enum class DeviceFeatureLimits {
   BufferAlignment = 0,
   BufferNoCopyAlignment,
-  MaxAnisotropicFiltering,
   MaxBindBytesBytes,
   MaxCubeMapDimension,
   MaxFragmentUniformVectors,
@@ -232,14 +232,16 @@ enum class DeviceFeatureLimits {
   MaxComputeWorkGroupInvocations,
   MaxVertexInputAttributes,
   MaxColorAttachments,
-  MaxVertexShaderStorageBlocks,
-  MaxFragmentShaderStorageBlocks,
-  MaxComputeShaderStorageBlocks,
   // I-005: Descriptor heap size limits for cross-platform compatibility
   MaxDescriptorHeapCbvSrvUav,
   MaxDescriptorHeapSamplers,
   MaxDescriptorHeapRtvs,
   MaxDescriptorHeapDsvs,
+  //@tencent only 腾讯添加的统一放在后面，否则单元测试用例会失败。
+  MaxAnisotropicFiltering,
+  MaxVertexShaderStorageBlocks,
+  MaxFragmentShaderStorageBlocks,
+  MaxComputeShaderStorageBlocks,
 };
 
 /**
