@@ -357,10 +357,12 @@ void RenderCommandAdapter::drawArraysIndirect(GLenum mode,
                                               Buffer& indirectBuffer,
                                               const GLvoid* IGL_NULLABLE indirectBufferOffset) {
   IGL_PROFILER_FUNCTION();
+#if IGL_OPENGL_ES
   if (!IGL_DEBUG_VERIFY(activeVAO_)) {
     return;
   }
   activeVAO_->bind();
+#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::DrawArraysIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -369,7 +371,9 @@ void RenderCommandAdapter::drawArraysIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
+#if IGL_OPENGL_ES
   activeVAO_->unbind();
+#endif
 }
 
 void RenderCommandAdapter::drawArraysInstanced(GLenum mode,
@@ -415,10 +419,12 @@ void RenderCommandAdapter::drawElementsIndirect(GLenum mode,
                                                 Buffer& indirectBuffer,
                                                 const GLvoid* IGL_NULLABLE indirectBufferOffset) {
   IGL_PROFILER_FUNCTION();
+#if IGL_OPENGL_ES
   if (!IGL_DEBUG_VERIFY(activeVAO_)) {
     return;
   }
   activeVAO_->bind();
+#endif
   willDraw();
   if (getContext().deviceFeatures().hasFeature(DeviceFeatures::DrawIndexedIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -427,7 +433,9 @@ void RenderCommandAdapter::drawElementsIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
+#if IGL_OPENGL_ES
   activeVAO_->unbind();
+#endif
 }
 
 void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
@@ -436,10 +444,12 @@ void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
                                                    GLsizei drawcount,
                                                    GLsizei stride) {
   IGL_PROFILER_FUNCTION();
+#if IGL_OPENGL_ES
   if (!IGL_DEBUG_VERIFY(activeVAO_)) {
     return;
   }
   activeVAO_->bind();
+#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::MultiDrawIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -449,7 +459,9 @@ void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
+#if IGL_OPENGL_ES
   activeVAO_->unbind();
+#endif
 }
 
 void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
@@ -460,10 +472,12 @@ void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
                                                      GLsizei drawcount,
                                                      GLsizei stride) {
   IGL_PROFILER_FUNCTION();
+#if IGL_OPENGL_ES
   if (!IGL_DEBUG_VERIFY(activeVAO_)) {
     return;
   }
   activeVAO_->bind();
+#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::MultiDrawIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -473,7 +487,9 @@ void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
+#if IGL_OPENGL_ES
   activeVAO_->unbind();
+#endif
 }
 
 void RenderCommandAdapter::endEncoding() {
