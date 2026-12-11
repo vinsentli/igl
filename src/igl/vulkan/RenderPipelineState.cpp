@@ -422,13 +422,12 @@ VkPipeline RenderPipelineState::getVkPipeline(
 
   if (!pipelineLayout) {
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-    const VkDescriptorSetLayout dsls[] = {
-        ctx.getGlobalUBOVulkanDescriptorSetLayout().getVkDescriptorSetLayout(),
-        dslBuffers->getVkDescriptorSetLayout(),
-        dslCombinedImageSamplers->getVkDescriptorSetLayout(),
-        dslStorageImages->getVkDescriptorSetLayout(),
-        ctx.getBindlessVkDescriptorSetLayout(),
-    };
+    VkDescriptorSetLayout dsls[kBindPoint_Max] = {};
+    dsls[kBindPoint_GlobalBuffers] = ctx.getGlobalUBOVulkanDescriptorSetLayout().getVkDescriptorSetLayout();
+    dsls[kBindPoint_Buffers] = dslBuffers->getVkDescriptorSetLayout();
+    dsls[kBindPoint_CombinedImageSamplers] = dslCombinedImageSamplers->getVkDescriptorSetLayout();
+    dsls[kBindPoint_StorageImages] = dslStorageImages->getVkDescriptorSetLayout();
+    dsls[kBindPoint_Bindless] = ctx.getBindlessVkDescriptorSetLayout();
 
     const VkPipelineLayoutCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,

@@ -24,6 +24,15 @@ static_assert(std::is_trivially_copyable_v<BindingsBuffers>);
 static_assert(std::is_trivially_copyable_v<BindingsTextures>);
 static_assert(std::is_trivially_copyable_v<BindingsStorageImages>);
 
+static bool hasGlobalBufferBindings(const BindingsBuffers& bindings) {
+  for (uint32_t binding : kGlobalBufferBindings) {
+    if (bindings.buffers[binding].buffer != VK_NULL_HANDLE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 ResourcesBinder::ResourcesBinder(const CommandBuffer* commandBuffer,
                                  VulkanContext& ctx,
                                  VkPipelineBindPoint bindPoint) :
@@ -280,7 +289,7 @@ void ResourcesBinder::updateBindingsByDescriptorBuffer(VkPipelineLayout layout,
     }
   }
   if ((isDirtyFlags_ & DirtyFlagBits_Buffers) != 0) {
-    if (!hasBindGlobalBuffers_) {
+    if (!hasBindGlobalBuffers_ && hasGlobalBufferBindings(bindingsBuffers_)) {
       if (!ctx_.updateBindingsBuffersByDescriptorBuffer(cmdBuffer_,
                                                         layout,
                                                         bindPoint_,
@@ -337,7 +346,7 @@ void ResourcesBinder::updateBindingsByDescriptorSet(VkPipelineLayout layout,
                                 state.info);
   }
   if ((isDirtyFlags_ & DirtyFlagBits_Buffers) != 0) {
-    if (!hasBindGlobalBuffers_) {
+    if (!hasBindGlobalBuffers_ && hasGlobalBufferBindings(bindingsBuffers_)) {
       ctx_.updateBindingsBuffers(cmdBuffer_,
                                  layout,
                                  bindPoint_,

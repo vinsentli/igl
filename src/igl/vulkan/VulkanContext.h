@@ -72,11 +72,22 @@ struct VulkanImageViewCreateInfo;
  */
 // NOLINTBEGIN(readability-identifier-naming)
 enum {
+#if IGL_PLATFORM_ANDROID
+  //腾讯内部使用
   kBindPoint_GlobalBuffers = 0,
   kBindPoint_Buffers = 1,
   kBindPoint_CombinedImageSamplers = 2,
   kBindPoint_StorageImages = 3,
   kBindPoint_Bindless = 4,
+#else
+  //外部IGL定义，供单元测试使用
+  kBindPoint_CombinedImageSamplers = 0,
+  kBindPoint_Buffers = 1,
+  kBindPoint_StorageImages = 2,
+  kBindPoint_GlobalBuffers = 3,
+  kBindPoint_Bindless = 4,
+#endif
+  kBindPoint_Max = 5
 };
 
 constexpr uint32_t kGlobalBufferBindings[] = {10u, 11u, 12u};

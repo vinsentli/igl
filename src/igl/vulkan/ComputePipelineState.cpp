@@ -78,13 +78,12 @@ VkPipeline ComputePipelineState::getVkPipeline() const {
 
   // NOLINTBEGIN(readability-identifier-naming)
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-  const VkDescriptorSetLayout DSLs[] = {
-      ctx.getGlobalUBOVulkanDescriptorSetLayout().getVkDescriptorSetLayout(),
-      dslBuffers->getVkDescriptorSetLayout(),
-      dslCombinedImageSamplers->getVkDescriptorSetLayout(),
-      dslStorageImages->getVkDescriptorSetLayout(),
-      ctx.getBindlessVkDescriptorSetLayout(),
-  };
+  VkDescriptorSetLayout DSLs[kBindPoint_Max] = {};
+  DSLs[kBindPoint_GlobalBuffers] = ctx.getGlobalUBOVulkanDescriptorSetLayout().getVkDescriptorSetLayout();
+  DSLs[kBindPoint_Buffers] = dslBuffers->getVkDescriptorSetLayout();
+  DSLs[kBindPoint_CombinedImageSamplers] = dslCombinedImageSamplers->getVkDescriptorSetLayout();
+  DSLs[kBindPoint_StorageImages] = dslStorageImages->getVkDescriptorSetLayout();
+  DSLs[kBindPoint_Bindless] = ctx.getBindlessVkDescriptorSetLayout();
   // NOLINTEND(readability-identifier-naming)
 
   const VkPipelineLayoutCreateInfo ci = {
