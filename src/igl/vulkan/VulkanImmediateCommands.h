@@ -27,7 +27,11 @@ class VulkanImmediateCommands final {
  public:
   // The maximum number of command buffers which can simultaneously exist in the system; when we run
   // out of buffers, we stall and wait until an existing buffer becomes available
+#if IGL_PLATFORM_ANDROID
   static constexpr uint32_t kMaxCommandBuffers = 12;
+#else
+  static constexpr uint32_t kMaxCommandBuffers = 32;
+#endif
   // The most wait semaphores, and separately the most signal semaphores, that `waitSemaphore()`
   // and `signalSemaphore()` add to one submission; a call past it returns false and changes
   // nothing.

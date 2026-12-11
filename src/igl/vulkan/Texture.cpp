@@ -254,6 +254,9 @@ Result Texture::create(const TextureDesc& desc) {
   const VkImageTiling tiling = desc.tiling == TextureDesc::TextureTiling::Optimal
                                    ? VK_IMAGE_TILING_OPTIMAL
                                    : VK_IMAGE_TILING_LINEAR;
+  const bool useHostMappedUpload =
+      tiling == VK_IMAGE_TILING_LINEAR &&
+      (memFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
   if (getProperties().numPlanes > 1) {
     // some constraints for multiplanar image formats
@@ -282,7 +285,7 @@ Result Texture::create(const TextureDesc& desc) {
   //   5. host copy not degrading subsequent GPU access (optimalDeviceAccess == VK_TRUE). If the
   //      driver reports that supporting host copy for this format would hurt device access, we
   //      prefer the staging path to keep runtime sampling performance optimal.
-  if (ctx.features().has_VK_EXT_host_image_copy &&
+  if (!useHostMappedUpload && ctx.features().has_VK_EXT_host_image_copy &&
       desc_.storage != igl::ResourceStorage::Memoryless && getProperties().numPlanes <= 1) {
     VkFormatProperties3 formatProps3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
     VkFormatProperties2 formatProps2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,

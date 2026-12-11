@@ -417,9 +417,7 @@ Result VulkanSwapchain::acquireNextImage() {
                                        &nextImageIndex);
   }
 
-  if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
-      return Result(Result::Code::RuntimeError);
-  } else if (acquireResult == VK_SUBOPTIMAL_KHR) {
+  if (acquireResult == VK_SUBOPTIMAL_KHR) {
     IGL_LOG_INFO_ONCE(
         "vkAcquireNextImageKHR returned VK_SUBOPTIMAL_KHR. The Vulkan swapchain is no longer "
         "compatible with the surface");
