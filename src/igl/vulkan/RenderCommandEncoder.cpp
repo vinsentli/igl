@@ -685,6 +685,7 @@ void RenderCommandEncoder::bindViewport(const Viewport& viewport) {
 
   More details: https://www.saschawillems.de/blog/2019/03/29/flipping-the-vulkan-viewport/
   **/
+#if IGL_PLATFORM_ANDROID
   const VkViewport vp = {
       .x = viewport.x,
       .y = viewport.y,
@@ -693,6 +694,16 @@ void RenderCommandEncoder::bindViewport(const Viewport& viewport) {
       .minDepth = viewport.minDepth,
       .maxDepth = viewport.maxDepth,
   };
+#else
+  const VkViewport vp = {
+      .x = viewport.x,
+      .y = viewport.height - viewport.y,
+      .width = viewport.width,
+      .height = -viewport.height,
+      .minDepth = viewport.minDepth,
+      .maxDepth = viewport.maxDepth,
+  };
+#endif
   ctx_.vf_.vkCmdSetViewport(cmdBuffer_, 0, 1, &vp);
   if (replay_) {
     replay_->viewport = vp;
