@@ -1686,13 +1686,13 @@ Result VulkanContext::initContext(const HWDeviceDesc& desc,
 
   // @tencent only
   supportMemoryLess_ = iFindMemoryType(&vf_, vkPhysicalDevice_, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
-  IGL_LOG_INFO("Vulkan, this device support memory less : %s", supportMemoryLess_ ? "true" : "false");
+  IGL_LOG_INFO("Vulkan, this device support memory less : %s\n", supportMemoryLess_ ? "true" : "false");
 
   bool supportMemoryCoherent = iFindMemoryType(&vf_, vkPhysicalDevice_, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  IGL_LOG_INFO("Vulkan, this device support Memory Coherent : %s", supportMemoryCoherent ? "true" : "false");
+  IGL_LOG_INFO("Vulkan, this device support Memory Coherent : %s\n", supportMemoryCoherent ? "true" : "false");
 
   bool supportMemoryCached= iFindMemoryType(&vf_, vkPhysicalDevice_, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-  IGL_LOG_INFO("Vulkan, this device support Memory Cached : %s", supportMemoryCached ? "true" : "false");
+  IGL_LOG_INFO("Vulkan, this device support Memory Cached : %s\n", supportMemoryCached ? "true" : "false");
   // @tencent only
 
   return Result();
