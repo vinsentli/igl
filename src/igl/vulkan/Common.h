@@ -119,7 +119,7 @@ struct VulkanContextConfig {
   bool enableConcurrentVkDevicesSupport = false;
 
   bool enableValidation = true;
-  bool enableGPUAssistedValidation = true;
+  bool enableGPUAssistedValidation = !IGL_PLATFORM_MACOSX;
   // Android validation remains disabled unless the caller explicitly opts in.
   bool enableValidationOnAndroid = false;
   bool enableExtraLogs = true;
@@ -154,6 +154,9 @@ struct VulkanContextConfig {
 
   // Use VK_EXT_headless_surface to create a headless swapchain
   bool headless = false;
+
+  // Swapchain images leave out VK_IMAGE_USAGE_STORAGE_BIT, so drivers may compress them
+  bool swapchainNoStorage{false};
 
   // Size for VulkanMemoryAllocator's default pool block size parameter.
   // Only relevant if VMA is used for memory allocation.

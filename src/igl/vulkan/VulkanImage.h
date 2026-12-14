@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <optional>
 #include <igl/vulkan/Common.h>
 #include <igl/vulkan/VulkanHelpers.h>
 #include <igl/vulkan/VulkanImageView.h>
@@ -31,6 +32,17 @@ struct VulkanImageCreateInfo {
   bool isImported = false;
   bool isSrgbMutableFormat = false;
 };
+
+/// Selects the memory type for an imported `AHardwareBuffer`: one of the types `allowedTypeBits`
+/// allows (`VkAndroidHardwareBufferPropertiesANDROID::memoryTypeBits`). A type is eligible when
+/// its `VK_MEMORY_PROPERTY_PROTECTED_BIT` matches the image's `VK_IMAGE_CREATE_PROTECTED_BIT`.
+/// Among eligible types, a `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` type is preferred.
+///
+/// Returns `std::nullopt` when no allowed type is eligible.
+[[nodiscard]] std::optional<uint32_t> selectAhbMemoryTypeIndex(
+    const VkPhysicalDeviceMemoryProperties& memProps,
+    uint32_t allowedTypeBits,
+    VkImageCreateFlags imageCreateFlags) noexcept;
 
 /**
  * @brief Encapsulates a Vulkan Image object (`VkImage`) along with some of its properties
@@ -107,10 +119,12 @@ class VulkanImage final {
    * The image must contain at least one mip-level, one array layer and one sample
    * (`VK_SAMPLE_COUNT_1_BIT`). The format cannot be undefined (`VK_FORMAT_UNDEFINED`).
    *
-   * If the image is host-visible (`memFlags` contains `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`), then
-   * it is memory mapped until the object's destruction.
+   * The imported memory remains unmapped.
    *
    * This constructor is only supported on Android environments.
+   *
+   * The memory type comes from `selectAhbMemoryTypeIndex()`; when it finds none, construction fails
+   * with `VK_ERROR_INVALID_EXTERNAL_HANDLE`.
    *
    * NOTE: Importing a hardware buffer causes Vulkan to acquire a reference to the hardware buffer,
    * which it releases when the allocated memory is freed. Destroying a VulkanImage does not
@@ -307,9 +321,11 @@ class VulkanImage final {
   // Vulkan as for v1.3.210 supports max 3 planes for multi-plane images.
   static constexpr uint8_t kMaxImagePlanes = 3;
 
+  // NOLINTNEXTLINE(readability-identifier-naming)
   const VulkanContext* ctx_ = nullptr;
   VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
   VkDevice device_ = VK_NULL_HANDLE;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   VkImage vkImage_ = VK_NULL_HANDLE;
   VkImageUsageFlags usageFlags_ = 0;
   // Separate VkDeviceMemory objects to support disjoint multiplanar images
@@ -331,8 +347,17 @@ class VulkanImage final {
   // NOLINTNEXTLINE(readability-identifier-naming)
   bool isDepthOrStencilFormat_ = false;
   VkDeviceSize allocatedSize = 0;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   mutable VkImageLayout imageLayout_ = VK_IMAGE_LAYOUT_UNDEFINED; // current image layout
   bool isImported_ = false;
+  // @fb-only
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  mutable bool isForeignQueueManaged_ = false;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  mutable bool isForeignOwned_ = false;
+  // @fb-only
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  mutable VkImageLayout foreignImageLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   bool isExported_ = false;
   bool isCubemap_ = false;
   // True when the VkImage was created UNORM with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and a

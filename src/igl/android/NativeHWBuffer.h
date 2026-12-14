@@ -63,6 +63,9 @@ class INativeHWTextureBuffer {
   }
 
   Result createWithHWBuffer(AHardwareBuffer* IGL_NULLABLE buffer);
+  /// `dataSpace` is the buffer's Android dataspace as AImage_getDataSpace() reports it, or 0 when
+  /// unknown.
+  Result createWithHWBuffer(AHardwareBuffer* IGL_NULLABLE buffer, int32_t dataSpace);
 
   Result createHWBuffer(const TextureDesc& desc, bool hasStorageAlready, bool surfaceComposite, bool isVulkanQualcomm);
 
@@ -96,6 +99,8 @@ class INativeHWTextureBuffer {
   TextureDesc textureDesc_;
   mutable void * cpuReadMemoryAddress_ = nullptr;
   std::shared_ptr<AHardwareBufferFunctionTable> funcTable_ = nullptr;
+  // The dataspace passed to createWithHWBuffer(), for createTextureInternal(); 0 when unknown.
+  int32_t dataSpace_{0};
 };
 
 // utils

@@ -125,6 +125,22 @@ TEST_F(DeviceVulkanTest, Semaphores) {
   }
 }
 
+// @fb-only
+TEST_F(DeviceVulkanTest, YcbcrSamplerWithDefaultFilters) {
+  for (const TextureFormat format : {TextureFormat::YUV_NV12, TextureFormat::YUV_420p}) {
+    SCOPED_TRACE(static_cast<int>(format));
+    const SamplerStateDesc desc{.yuvFormat = format};
+    ASSERT_EQ(desc.minFilter, SamplerMinMagFilter::Nearest);
+    ASSERT_EQ(desc.magFilter, SamplerMinMagFilter::Nearest);
+
+    Result ret;
+    const auto sampler = iglDev_->createSamplerState(desc, &ret);
+    ASSERT_TRUE(ret.isOk()) << ret.message.c_str();
+    ASSERT_NE(sampler, nullptr);
+    EXPECT_TRUE(sampler->isYUV());
+  }
+}
+
 TEST_F(DeviceVulkanTest, PlatformDeviceSampler) {
   Result ret;
   TextureDesc textureDesc =
@@ -239,11 +255,15 @@ TEST_F(DeviceVulkanTest, EnsureValidation) {
 #endif
   EXPECT_EQ(iglDev_->hasFeature(DeviceFeatures::ValidationLayersEnabled),
             ctx.areValidationLayersEnabled());
+  EXPECT_EQ(vulkan::VulkanContextConfig{}.enableGPUAssistedValidation, !IGL_PLATFORM_MACOSX);
+  EXPECT_EQ(util::device::vulkan::getContextConfig().enableGPUAssistedValidation,
+            !IGL_PLATFORM_MACOSX);
 }
 
 TEST_F(DeviceVulkanTest, ValidationOptOut) {
   const auto config = util::device::vulkan::getContextConfig(false);
   EXPECT_FALSE(config.enableValidation);
+  EXPECT_FALSE(config.enableGPUAssistedValidation);
   EXPECT_FALSE(config.terminateOnValidationError);
   auto device = util::device::vulkan::createTestDevice(config);
   ASSERT_NE(device, nullptr);

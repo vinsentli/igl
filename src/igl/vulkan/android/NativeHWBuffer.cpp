@@ -13,8 +13,10 @@
 #if defined(IGL_ANDROID_HWBUFFER_SUPPORTED)
 
 #include <android/hardware_buffer.h>
+#include <optional>
 #include <vulkan/vulkan_android.h>
 #include <igl/Macros.h>
+#include <igl/vulkan/CommandBuffer.h>
 #include <igl/vulkan/Device.h>
 #include <igl/vulkan/VulkanContext.h>
 #include <igl/vulkan/VulkanEnumToString.h>
@@ -28,65 +30,34 @@
 #include <mutex>
 #endif
 
-// Older NDK sysroots lack AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 (0x23, NDK r21). Newer ones declare
-// it as an enumerator, so this fallback must follow <android/hardware_buffer.h>.
-#if !defined(AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420)
-// NOLINTNEXTLINE(readability-identifier-naming) - macro name must match the NDK enumerator
-#define AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 0x23
-#endif
-
 namespace igl::vulkan::android {
 
 namespace {
-uint32_t ivkGetMemoryTypeIndex(const VkPhysicalDeviceMemoryProperties& memProps,
-                               const uint32_t typeBits,
-                               const VkMemoryPropertyFlags requiredProperties) {
-  // Search memory types to find the index with the requested properties.
-  for (uint32_t type = 0; type < memProps.memoryTypeCount; type++) {
-    if ((typeBits & (1 << type)) != 0) {
-      // Test if this memory type has the required properties.
-      const VkFlags propertyFlags = memProps.memoryTypes[type].propertyFlags;
-      if ((propertyFlags & requiredProperties) == requiredProperties) {
-        return type;
-      }
-    }
-  }
-  return 0;
-}
-
-// VK_KHR_driver_properties gives a narrow gate; zeroed pre-1.2 properties skip the workaround.
-bool needsLegacyQualcommCbCrSwap(const VkPhysicalDeviceDriverPropertiesKHR& driverProps,
-                                 uint32_t ahbFormat) {
-  const bool isQualcommDriver = driverProps.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
-  const bool isLegacyConformance =
-      driverProps.conformanceVersion.major < 1 ||
-      (driverProps.conformanceVersion.major == 1 && driverProps.conformanceVersion.minor < 3);
-  return isQualcommDriver && isLegacyConformance &&
-         ahbFormat == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
-}
-
 #if IGL_LOGGING_ENABLED
-// Emits a one-time debug snapshot of the first imported AHB's format and usage, its Vulkan format,
-// the driver properties and whether the legacy Qualcomm Cb/Cr swap applies. The std::call_once
-// guard is owned here rather than on the texture-creation path, so callers add a single line and
-// the diagnostics never re-run per import.
+// Emits a one-time debug snapshot of the first imported AHB's format, usage and dataspace, its
+// Vulkan format, the driver properties and the YCbCr model and range used beside the driver's
+// suggestion. The std::call_once guard is owned here
+// rather than on the texture-creation path, so callers add a single line and the diagnostics never
+// re-run per import.
 void logFirstAhbImportDiagnostics(const AHardwareBuffer_Desc& hwbDesc,
                                   const VkAndroidHardwareBufferFormatPropertiesANDROID& formatProps,
                                   const VkPhysicalDeviceDriverPropertiesKHR& driverProps,
-                                  bool swapCbCr) {
+                                  int32_t dataSpace,
+                                  YcbcrModelAndRange ycbcr) {
   static std::once_flag once;
-  std::call_once(once, [&hwbDesc, &formatProps, &driverProps, swapCbCr]() {
+  std::call_once(once, [&hwbDesc, &formatProps, &driverProps, dataSpace, ycbcr]() {
     const VkComponentMapping& components = formatProps.samplerYcbcrConversionComponents;
+    const DataSpaceFields dataSpaceFields = decodeDataSpace(dataSpace);
     IGL_LOG_DEBUG(
         "[vulkan][ahb][first_frame] Vulkan AHB import\n"
-        "  ahbFormat=0x%x ahbUsage=0x%llx cbcrSwap=%s\n"
+        "  ahbFormat=0x%x ahbUsage=0x%llx\n"
         "  format=%s (%d) externalFormat=0x%llx formatFeatures=0x%x chromaFilter=%s\n"
         "  components r=%s g=%s b=%s a=%s\n"
-        "  ycbcrModel=%s ycbcrRange=%s\n"
+        "  dataSpace=0x%x standard=%u transfer=%u range=%u\n"
+        "  ycbcrModel=%s (suggested %s) ycbcrRange=%s (suggested %s)\n"
         "  driverID=%s (%d) conformance=%u.%u.%u.%u\n",
         static_cast<unsigned>(hwbDesc.format),
         static_cast<unsigned long long>(hwbDesc.usage),
-        swapCbCr ? "yes" : "no",
         vkFormatToString(formatProps.format),
         static_cast<int>(formatProps.format),
         static_cast<unsigned long long>(formatProps.externalFormat),
@@ -96,7 +67,13 @@ void logFirstAhbImportDiagnostics(const AHardwareBuffer_Desc& hwbDesc,
         vkComponentSwizzleToString(components.g),
         vkComponentSwizzleToString(components.b),
         vkComponentSwizzleToString(components.a),
+        static_cast<unsigned>(dataSpace),
+        dataSpaceFields.standard,
+        dataSpaceFields.transfer,
+        dataSpaceFields.range,
+        vkSamplerYcbcrModelConversionToString(ycbcr.model),
         vkSamplerYcbcrModelConversionToString(formatProps.suggestedYcbcrModel),
+        vkSamplerYcbcrRangeToString(ycbcr.range),
         vkSamplerYcbcrRangeToString(formatProps.suggestedYcbcrRange),
         vkDriverIdToString(driverProps.driverID),
         static_cast<int>(driverProps.driverID),
@@ -181,6 +158,26 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
   }
   AHardwareBuffer_Desc hwbDesc{};
   funcTable_->AHardwareBuffer_describe(hwBuffer, &hwbDesc);
+  if ((hwbDesc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) != 0) {
+    auto& ctx = device_.getVulkanContext();
+    VkPhysicalDeviceProtectedMemoryFeatures protectedFeatures = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &protectedFeatures,
+    };
+    ctx.vf_.vkGetPhysicalDeviceFeatures2(ctx.getVkPhysicalDevice(), &features);
+    IGL_LOG_ERROR(
+        "AHB import: protected content is not supported (device protectedMemory=%u); "
+        "IGL has no protected queues or command submissions\n",
+        static_cast<unsigned>(protectedFeatures.protectedMemory));
+    return Result(
+        Result::Code::Unsupported,
+        protectedFeatures.protectedMemory == VK_TRUE
+            ? "Protected AHardwareBuffer import requires protected Vulkan execution"
+            : "Vulkan device does not support protectedMemory for AHardwareBuffer import");
+  }
 
   VkImageAspectFlags aspectMask = 0;
   switch (hwbDesc.format) {
@@ -206,10 +203,6 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
 
   auto& ctx = device_.getVulkanContext();
   auto* device = device_.getVulkanContext().getVkDevice();
-  VkImageCreateFlags createFlags = 0;
-  if (hwbDesc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) {
-    createFlags |= VK_IMAGE_CREATE_PROTECTED_BIT;
-  }
 
   VkAndroidHardwareBufferFormatPropertiesANDROID ahbFormatProps = {
       .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
@@ -220,14 +213,24 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
       .pNext = &ahbFormatProps,
   };
 
-  VK_ASSERT(ctx.vf_.vkGetAndroidHardwareBufferPropertiesANDROID(device, hwBuffer, &ahbProps));
+  const VkResult propertiesResult =
+      ctx.vf_.vkGetAndroidHardwareBufferPropertiesANDROID(device, hwBuffer, &ahbProps);
+  if (propertiesResult != VK_SUCCESS) {
+    IGL_LOG_ERROR(
+        "AHB import: vkGetAndroidHardwareBufferPropertiesANDROID() failed (VkResult %d)\n",
+        static_cast<int>(propertiesResult));
+    return getResultFromVkResult(propertiesResult);
+  }
 
-  const VkPhysicalDeviceDriverPropertiesKHR& driverProps =
-      ctx.getVkPhysicalDeviceDriverProperties();
-  const bool swapCbCr = needsLegacyQualcommCbCrSwap(driverProps, hwbDesc.format);
+  const YcbcrModelAndRange suggestedYcbcr{
+      .model = ahbFormatProps.suggestedYcbcrModel,
+      .range = ahbFormatProps.suggestedYcbcrRange,
+  };
+  const YcbcrModelAndRange ycbcr = ycbcrModelAndRangeForDataSpace(dataSpace_, suggestedYcbcr);
 
 #if IGL_LOGGING_ENABLED
-  logFirstAhbImportDiagnostics(hwbDesc, ahbFormatProps, driverProps, swapCbCr);
+  logFirstAhbImportDiagnostics(
+      hwbDesc, ahbFormatProps, ctx.getVkPhysicalDeviceDriverProperties(), dataSpace_, ycbcr);
 #endif
 
   // Some drivers map a camera buffer to a concrete multi-planar VkFormat (for example
@@ -278,7 +281,7 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
 
   VkImageCreateInfo vkImageInfo = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                    .pNext = &externalMemoryImageInfo,
-                                   .flags = createFlags,
+                                   .flags = 0,
                                    .imageType = VK_IMAGE_TYPE_2D,
                                    .format = ahbFormatProps.format,
                                    .extent = {.width = static_cast<uint32_t>(desc.width),
@@ -293,8 +296,21 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
                                    .queueFamilyIndexCount = 0,
                                    .pQueueFamilyIndices = nullptr,
                                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-  // Create Vk Image.
-  VK_ASSERT(ctx.vf_.vkCreateImage(device, &vkImageInfo, nullptr, &vkImage));
+
+  const std::optional<uint32_t> memoryTypeIndex =
+      selectAhbMemoryTypeIndex(ctx.memoryProperties, ahbProps.memoryTypeBits, vkImageInfo.flags);
+  if (!memoryTypeIndex) {
+    IGL_LOG_ERROR("AHB import: no eligible memory type (memoryTypeBits 0x%x)\n",
+                  ahbProps.memoryTypeBits);
+    return Result(Result::Code::Unsupported, "AHardwareBuffer allows no eligible memory type");
+  }
+
+  const VkResult createResult = ctx.vf_.vkCreateImage(device, &vkImageInfo, nullptr, &vkImage);
+  if (createResult != VK_SUCCESS) {
+    IGL_LOG_ERROR("AHB import: vkCreateImage() failed (VkResult %d)\n",
+                  static_cast<int>(createResult));
+    return getResultFromVkResult(createResult);
+  }
 
   if (vkImage == VK_NULL_HANDLE) {
     IGL_LOG_ERROR("failed to create image view format is %d and external format is %d",
@@ -327,12 +343,6 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
       .image = vkImage,
       .buffer = VK_NULL_HANDLE};
 
-  // Find the memory type that supports the required properties.
-  uint32_t memoryTypeBits = ahbProps.memoryTypeBits;
-
-  uint32_t typeIndex = ivkGetMemoryTypeIndex(
-      ctx.memoryProperties, memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
   // An instance of the VkMemoryAllocateInfo structure defines a memory import
   // operation.
   VkMemoryAllocateInfo memAllocInfo = {
@@ -344,13 +354,19 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
       // vkGetAndroidHardwareBufferPropertiesANDROID() for the Android hardware
       // buffer.
       .allocationSize = ahbProps.allocationSize,
-      .memoryTypeIndex = typeIndex};
+      .memoryTypeIndex = *memoryTypeIndex};
 
   // A Vulkan device operates on data in device memory via memory objects that
   // are represented in the API by a VkDeviceMemory handle.
   // Allocate memory.
   VkDeviceMemory vkDeviceMemory = VK_NULL_HANDLE;
-  VK_ASSERT(ctx.vf_.vkAllocateMemory(device, &memAllocInfo, nullptr, &vkDeviceMemory));
+  VkResult vkResult = ctx.vf_.vkAllocateMemory(device, &memAllocInfo, nullptr, &vkDeviceMemory);
+  if (vkResult != VK_SUCCESS) {
+    IGL_LOG_ERROR("AHB import: vkAllocateMemory() failed (VkResult %d)\n",
+                  static_cast<int>(vkResult));
+    ctx.vf_.vkDestroyImage(device, vkImage, nullptr);
+    return getResultFromVkResult(vkResult);
+  }
 
   VK_ASSERT(ivkSetDebugObjectName(&ctx.vf_,
                                   device,
@@ -359,7 +375,14 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
                                   "Memory: AHB NativeHWTextureBuffer"));
 
   // Attach memory to the image object.
-  VK_ASSERT(ctx.vf_.vkBindImageMemory(device, vkImage, vkDeviceMemory, 0));
+  vkResult = ctx.vf_.vkBindImageMemory(device, vkImage, vkDeviceMemory, 0);
+  if (vkResult != VK_SUCCESS) {
+    IGL_LOG_ERROR("AHB import: vkBindImageMemory() failed (VkResult %d)\n",
+                  static_cast<int>(vkResult));
+    ctx.vf_.vkFreeMemory(device, vkDeviceMemory, nullptr);
+    ctx.vf_.vkDestroyImage(device, vkImage, nullptr);
+    return getResultFromVkResult(vkResult);
+  }
 
   auto vulkanImage = VulkanImage(ctx,
                                  vkImage,
@@ -375,6 +398,8 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
                                  true);
   vulkanImage.vkMemory_[0] = vkDeviceMemory;
   vulkanImage.extendedFormat_ = externalFormat.externalFormat;
+  vulkanImage.isForeignQueueManaged_ = ctx.features().has_VK_EXT_queue_family_foreign;
+  vulkanImage.isForeignOwned_ = vulkanImage.isForeignQueueManaged_;
 
   VkImageViewCreateInfo viewInfo = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -404,13 +429,6 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
 
   if (ahbFormatProps.format == VK_FORMAT_UNDEFINED && externalFormat.externalFormat) {
     viewInfo.pNext = &conversionInfo;
-    // Use the driver-reported raw-plane swizzle, except for YUV_420_888 (Y8Cb8Cr8_420) buffers on
-    // legacy Qualcomm-Adreno drivers, whose reported IDENTITY mapping still swaps Cb/Cr.
-    VkComponentMapping components = ahbFormatProps.samplerYcbcrConversionComponents;
-    if (swapCbCr) {
-      components.r = VK_COMPONENT_SWIZZLE_B;
-      components.b = VK_COMPONENT_SWIZZLE_R;
-    }
     // A driver whose external format lacks the linear-filter feature (PowerVR, for one) accepts
     // only a nearest chroma filter in the conversion; the context's cache keys on the filter too.
     const VkFilter chromaFilter =
@@ -420,9 +438,9 @@ Result NativeHWTextureBuffer::createTextureInternal(AHardwareBuffer* hwBuffer) {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
         .pNext = &externalFormat,
         .format = ahbFormatProps.format,
-        .ycbcrModel = ahbFormatProps.suggestedYcbcrModel,
-        .ycbcrRange = ahbFormatProps.suggestedYcbcrRange,
-        .components = components,
+        .ycbcrModel = ycbcr.model,
+        .ycbcrRange = ycbcr.range,
+        .components = ahbFormatProps.samplerYcbcrConversionComponents,
         .xChromaOffset = ahbFormatProps.suggestedXChromaOffset,
         .yChromaOffset = ahbFormatProps.suggestedYChromaOffset,
         .chromaFilter = chromaFilter,
@@ -480,11 +498,8 @@ Result NativeHWTextureBuffer::uploadInternal(TextureType /*type*/,
     return result;
   }
 
-  // The underlying VkImage was created with VK_IMAGE_LAYOUT_UNDEFINED and the pixel
-  // upload above happens through the AHardwareBuffer CPU lock path (no GPU commands).
-  // Without an explicit layout transition, the image stays in UNDEFINED, which is
-  // not legal to sample from in shaders. Transition to SHADER_READ_ONLY_OPTIMAL via
-  // a one-shot immediate command buffer so subsequent draws can sample the texture.
+  // The CPU upload is followed by a one-shot layout transition. Foreign-managed images finish in
+  // GENERAL, and render-pass dependencies transition them again before sampling.
   if (texture_) {
     const VkImageSubresourceRange subresourceRange = {
         .aspectMask = [numPlanes = igl::vulkan::getNumImagePlanes(
@@ -506,6 +521,8 @@ Result NativeHWTextureBuffer::uploadInternal(TextureType /*type*/,
 
     auto& ctx = device_.getVulkanContext();
     const auto& wrapper = ctx.immediate_->acquire();
+    ForeignImageJournal foreignImages;
+    ctx.beginForeignImageJournal(foreignImages, wrapper.cmdBuf);
     texture_->image.transitionLayout(wrapper.cmdBuf,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -513,7 +530,12 @@ Result NativeHWTextureBuffer::uploadInternal(TextureType /*type*/,
                                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      subresourceRange);
-    ctx.immediate_->submit(wrapper);
+    VkResult submitResult = VK_SUCCESS;
+    const auto submitHandle = ctx.submitWithForeignImages(foreignImages, wrapper, submitResult);
+    if (submitHandle.empty() || submitResult != VK_SUCCESS) {
+      return Result(Result::Code::RuntimeError,
+                    "Cannot submit the hardware-buffer upload command buffer");
+    }
   }
 
   return result;

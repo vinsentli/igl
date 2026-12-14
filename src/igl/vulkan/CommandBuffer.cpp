@@ -43,6 +43,7 @@ CommandBuffer::CommandBuffer(VulkanContext& ctx, CommandBufferDesc desc) :
     IGL_DEBUG_ASSERT(timer.belongsTo(ctx_), "The timer was created by another Vulkan device");
     timerSlot_ = timer.begin(cmdBuf_);
   }
+  ctx_.beginForeignImageJournal(foreignImages_, cmdBuf_);
 }
 
 CommandBuffer::Reusable::Reusable(VulkanContext& ctx,
@@ -82,11 +83,12 @@ CommandBuffer::~CommandBuffer() {
   // submitted runs nothing: it gives back the slots, its Vulkan command buffer and its count in the
   // queue
   if (executesSlots_ && !isSubmitted_) {
-    releaseExecutedSlots({});
-    ctx_.immediate_->release(*wrapper_);
+    discard(false);
     if (numBuffersLeftToSubmit_) {
       --*numBuffersLeftToSubmit_;
     }
+  } else if (!isSubmitted_ && foreignImages_.cmdBuf != VK_NULL_HANDLE) {
+    ctx_.finishForeignImages(foreignImages_, false);
   }
   if (!reusable_) {
     return;
@@ -96,6 +98,19 @@ CommandBuffer::~CommandBuffer() {
   if (reusable_->recordingSlot != kNoSlot) {
     failRecording(Result(Result::Code::RuntimeError,
                          "The reusable command buffer was destroyed while it recorded a slot"));
+  }
+}
+
+void CommandBuffer::discard(bool clearInjectedSemaphores) {
+  IGL_PROFILER_FUNCTION();
+  IGL_ENSURE_VULKAN_CONTEXT_THREAD(&ctx_);
+  ctx_.finishForeignImages(foreignImages_, false);
+  releaseExecutedSlots({});
+  if (clearInjectedSemaphores &&
+      (!executesSlots_ || wrapper_->handle == ctx_.immediate_->getNextSubmitHandle())) {
+    ctx_.immediate_->discard(*wrapper_);
+  } else {
+    ctx_.immediate_->release(*wrapper_);
   }
 }
 
@@ -409,7 +424,9 @@ void CommandBuffer::releaseExecutedSlots(VulkanImmediateCommands::SubmitHandle s
   for (const ExecutedSlot& executed : executedSlots_) {
     ReusableSlot& slot = executed.reusable->slots[executed.slot];
     slot.executor = nullptr;
-    if (!submission.empty()) {
+    // A submission that Vulkan did not queue ran none of the slot's commands: the slot keeps its
+    // last run.
+    if (!submission.empty() && submission != ctx_.immediate_->unqueuedSubmission_) {
       slot.lastRun = submission;
       executed.reusable->lastSubmission = submission;
     }

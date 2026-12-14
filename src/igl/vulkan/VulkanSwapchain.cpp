@@ -117,7 +117,8 @@ VkImageUsageFlags chooseUsageFlags(const VulkanFunctionTable& vf,
                                    VkPhysicalDevice pd,
                                    VkSurfaceKHR surface,
                                    VkFormat format,
-                                   VkSurfaceCapabilitiesKHR& caps) {
+                                   VkSurfaceCapabilitiesKHR& caps,
+                                   bool noStorage) {
   VkImageUsageFlags usageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   VK_ASSERT(vf.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, &caps));
@@ -130,9 +131,8 @@ VkImageUsageFlags chooseUsageFlags(const VulkanFunctionTable& vf,
   const bool isTilingOptimalSupported =
       (props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) > 0;
 
-  if (isStorageSupported && isTilingOptimalSupported) {
-    // vinsentli, 关闭VK_IMAGE_USAGE_STORAGE_BIT，否则影响高通UBWC
-    // usageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
+  if (!noStorage && isStorageSupported && isTilingOptimalSupported) {
+    usageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
   }
 
   return usageFlags;
@@ -176,7 +176,8 @@ VulkanSwapchain::VulkanSwapchain(VulkanContext& ctx, uint32_t width, uint32_t he
                                                         ctx.getVkPhysicalDevice(),
                                                         ctx.vkSurface_,
                                                         surfaceFormat_.format,
-                                                        ctx.deviceSurfaceCaps_);
+                                                        ctx.deviceSurfaceCaps_,
+                                                        ctx.config_.swapchainNoStorage);
 
   const uint32_t requestedSwapchainImageCount = chooseSwapImageCount(ctx.deviceSurfaceCaps_);
 
@@ -355,6 +356,10 @@ VkSemaphore VulkanSwapchain::getPresentSemaphore() const noexcept {
 }
 
 VulkanSwapchain::~VulkanSwapchain() {
+  if (ctx_.immediate_) {
+    // A kept acquire wait must not outlive the acquire semaphores destroyed with this object.
+    ctx_.immediate_->forgetSwapchainAcquireWait();
+  }
   for (auto& fence : acquireFences) {
     // this can be removed once we switch to timeline semaphores
     fence.wait();
@@ -388,6 +393,7 @@ Result VulkanSwapchain::acquireNextImage() {
       return Result(Result::Code::RuntimeError,
                     "Too many semaphores pending for the next Vulkan submission");
     }
+    ctx_.immediate_->swapchainAcquireWait_ = acquireSemaphore;
 
     // when timeout is set to UINT64_MAX, we wait until the next image has been acquired
     acquireResult = ctx_.vf_.vkAcquireNextImageKHR(ctx_.getVkDevice(),
