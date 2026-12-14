@@ -220,7 +220,13 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
     }
     VkFence signalFence = ctx.swapchain_->getAcquireFence();
 
-    const auto submitHandle = ctx.immediate_->submit(*cmdBuffer->wrapper_, signalFence);
+    VkResult submitResult = VK_SUCCESS;
+    const auto submitHandle = ctx.submitWithForeignImages(cmdBuffer->foreignImages_,
+                                                          *cmdBuffer->wrapper_,
+                                                          submitResult,
+                                                          VK_NULL_HANDLE,
+                                                          VK_NULL_HANDLE,
+                                                          signalFence);
 
     if (signalFence) {
       //如果有signalFence，必须要让wrapper_中的fence_激活一下，否则会一直处于等待状态，导致画面卡住
@@ -228,15 +234,15 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
     }
 
     ctx.present();
-    if (!cmdBuffer->reusable_ && !submitHandle.empty() &&
-        ctx.immediate_->lastSubmitResult_ == VK_SUCCESS) {
+    if (!cmdBuffer->reusable_ && !submitHandle.empty() && submitResult == VK_SUCCESS) {
       cmdBuffer->acceptedSubmitHandle_ = submitHandle;
     }
     return finishCommandBuffer(submitHandle);
   } else {
-    const auto submitHandle = ctx.immediate_->submit(*cmdBuffer->wrapper_);
-    if (!cmdBuffer->reusable_ && !submitHandle.empty() &&
-        ctx.immediate_->lastSubmitResult_ == VK_SUCCESS) {
+    VkResult submitResult = VK_SUCCESS;
+    const auto submitHandle = ctx.submitWithForeignImages(
+        cmdBuffer->foreignImages_, *cmdBuffer->wrapper_, submitResult);
+    if (!cmdBuffer->reusable_ && !submitHandle.empty() && submitResult == VK_SUCCESS) {
       cmdBuffer->acceptedSubmitHandle_ = submitHandle;
     }
     return finishCommandBuffer(submitHandle);
@@ -245,6 +251,7 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
 }
 
 void CommandQueue::forgetRejectedLayouts(VulkanContext& ctx) {
+#if USE_DEFAULT_SWAPCHAIN
   // IGL tracks image layouts when commands are recorded. The recording that Vulkan did not queue
   // may have transitioned the acquired swapchain image, which the GPU never did: its next use
   // transitions it from an undefined layout (its contents are discarded).
@@ -256,6 +263,7 @@ void CommandQueue::forgetRejectedLayouts(VulkanContext& ctx) {
     swapchain.swapchainTextures_[swapchain.currentImageIndex_]->image.imageLayout_ =
         VK_IMAGE_LAYOUT_UNDEFINED;
   }
+#endif
 }
 
 } // namespace igl::vulkan

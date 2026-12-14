@@ -202,6 +202,8 @@ class VulkanSwapchain : public std::enable_shared_from_this<VulkanSwapchain> {
   VkSurfaceFormatKHR surfaceFormat_{};
 
  private:
+  friend class CommandQueue;
+  friend class VulkanContext;
   static constexpr int kMaxPendingPresents = 2;
   // Aligned with kMaxPendingPresents: caps the number of in-flight transactions on the system
   // side, preventing unbounded growth of fd / AHB / VkSemaphore resources when SurfaceFlinger

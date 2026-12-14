@@ -3033,11 +3033,12 @@ VulkanImmediateCommands::SubmitHandle VulkanContext::submitWithForeignImages(
     const VulkanImmediateCommands::CommandBufferWrapper& wrapper,
     VkResult& outResult,
     VkSemaphore presentationSemaphore,
-    VkCommandBuffer nextCmdBuf) {
+    VkCommandBuffer nextCmdBuf,
+    VkFence signalFence) {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_SUBMIT);
   IGL_ENSURE_VULKAN_CONTEXT_THREAD(this);
   releaseForeignImages(journal);
-  const auto submitHandle = immediate_->submit(wrapper, presentationSemaphore, VK_NULL_HANDLE, nextCmdBuf);
+  const auto submitHandle = immediate_->submit(wrapper, presentationSemaphore, signalFence, nextCmdBuf);
   outResult = immediate_->lastSubmitResult_;
   finishForeignImages(journal, submitHandle != immediate_->unqueuedSubmission_);
   return submitHandle;

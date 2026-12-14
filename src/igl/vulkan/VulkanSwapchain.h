@@ -66,11 +66,9 @@ class VulkanSwapchain final {
 
   std::shared_ptr<VulkanTexture> getCurrentVulkanTexture() {
     if (getNextImage_) {
-      //TODO:vinsentli
       if (const Result result = acquireNextImage(); !result.isOk()) {
         return nullptr;
       }
-      getNextImage_ = false;
     }
 
     if (IGL_DEBUG_VERIFY(currentImageIndex_ < numSwapchainImages_)) {

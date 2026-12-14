@@ -323,7 +323,8 @@ class VulkanContext final {
       const VulkanImmediateCommands::CommandBufferWrapper& wrapper,
       VkResult& outResult,
       VkSemaphore presentationSemaphore = VK_NULL_HANDLE,
-      VkCommandBuffer nextCmdBuf = VK_NULL_HANDLE);
+      VkCommandBuffer nextCmdBuf = VK_NULL_HANDLE,
+      VkFence signalFence = VK_NULL_HANDLE);
   /// @brief Records an acquired image's final layout; returns true for its first foreign acquire.
   [[nodiscard]] bool trackForeignImage(VkCommandBuffer cmdBuf,
                                        const VulkanImage& image,
