@@ -26,7 +26,7 @@ BufferSynchronizationManager::BufferSynchronizationManager(size_t maxInFlightBuf
   // To workaround this, we init semaphore to 0 and then call dispatch_semaphore_signal() to
   // increase the value up to one less than the size of buffer pool
   frameBoundarySemaphore_ = dispatch_semaphore_create(0);
-  for (size_t i = 1; i < maxInFlightBuffers_; i++) {
+  for (size_t i = 0; i < maxInFlightBuffers_; i++) {
     dispatch_semaphore_signal(frameBoundarySemaphore_);
   }
 }

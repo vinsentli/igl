@@ -66,11 +66,15 @@ Result IDevice::validateTextureDesc(const TextureDesc& desc) const {
     return Result(Result::Code::ArgumentInvalid,
                   "ResourceStorage::Memoryless textures require TextureUsageBits::Attachment");
   }
+  //todo:vinsentli
+  (void)kMemorylessUsageMask;
+#if 0
   if ((desc.usage & ~kMemorylessUsageMask) != 0) {
     return Result(Result::Code::ArgumentInvalid,
                   "ResourceStorage::Memoryless textures only support TextureUsageBits::Attachment "
                   "and TextureUsageBits::InputAttachment");
   }
+#endif
   if (desc.numMipLevels > 1) {
     return Result(Result::Code::ArgumentInvalid,
                   "ResourceStorage::Memoryless textures must have a single mip level");

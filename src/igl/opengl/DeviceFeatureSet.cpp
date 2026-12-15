@@ -510,8 +510,7 @@ bool DeviceFeatureSet::isExtensionSupported(Extensions extension) const {
   case Extensions::MultiSampleApple:
     return hasESExtension(*this, "GL_APPLE_framebuffer_multisample");
   case Extensions::MultiSampleExt:
-    // This name is a prefix of GL_EXT_multisampled_render_to_texture2, so match it as a whole
-    return usesOpenGLES() && isSupportedExact("GL_EXT_multisampled_render_to_texture");
+    return hasESExtension(*this, "GL_EXT_multisampled_render_to_texture");
   case Extensions::MultiSampleExt2:
     return hasESExtension(*this, "GL_EXT_multisampled_render_to_texture2");
   case Extensions::MultiSampleImg:
@@ -986,13 +985,7 @@ bool DeviceFeatureSet::isInternalFeatureSupported(InternalFeatures feature) cons
            hasExtension(Extensions::DiscardFramebuffer);
 
   case InternalFeatures::MultisampledRenderToTexture: {
-    if (!usesOpenGLES() ||
-        (!hasExtension(Extensions::MultiSampleExt) && !hasExtension(Extensions::MultiSampleImg))) {
-      return false;
-    }
-    const auto* renderer = reinterpret_cast<const char*>(glContext_.getString(GL_RENDERER));
-    const auto* vendor = reinterpret_cast<const char*>(glContext_.getString(GL_VENDOR));
-    return !hasBrokenMultisampledRenderToTexture(renderer, vendor);
+    return hasExtension(Extensions::MultiSampleExt) || hasExtension(Extensions::MultiSampleImg);
   }
 
   case InternalFeatures::PolygonFillMode:

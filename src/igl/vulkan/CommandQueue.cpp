@@ -251,7 +251,7 @@ SubmitHandle CommandQueue::endCommandBuffer(VulkanContext& ctx,
 }
 
 void CommandQueue::forgetRejectedLayouts(VulkanContext& ctx) {
-#if USE_DEFAULT_SWAPCHAIN
+
   // IGL tracks image layouts when commands are recorded. The recording that Vulkan did not queue
   // may have transitioned the acquired swapchain image, which the GPU never did: its next use
   // transitions it from an undefined layout (its contents are discarded).
@@ -259,8 +259,15 @@ void CommandQueue::forgetRejectedLayouts(VulkanContext& ctx) {
     return;
   }
   VulkanSwapchain& swapchain = *ctx.swapchain_;
+#if USE_DEFAULT_SWAPCHAIN
   if (!swapchain.getNextImage_ && swapchain.currentImageIndex_ < swapchain.numSwapchainImages_) {
     swapchain.swapchainTextures_[swapchain.currentImageIndex_]->image.imageLayout_ =
+        VK_IMAGE_LAYOUT_UNDEFINED;
+  }
+#else
+  if (!swapchain.getNextImage_ && swapchain.currentAcquireTexture_ &&
+      swapchain.currentAcquireTexture_->texture()) {
+    swapchain.currentAcquireTexture_->texture()->getVulkanTexture().image.imageLayout_ =
         VK_IMAGE_LAYOUT_UNDEFINED;
   }
 #endif
