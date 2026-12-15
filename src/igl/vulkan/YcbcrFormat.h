@@ -87,7 +87,9 @@ struct DataSpaceFields {
   uint32_t transfer{0};
   uint32_t range{0};
 
-  bool operator==(const DataSpaceFields& other) const = default;
+  bool operator==(const DataSpaceFields& other) const {
+    return standard == other.standard && transfer == other.transfer && range == other.range;
+  }
 };
 
 /// Field values of <android/data_space.h>, shifted down to bit 0.
@@ -115,7 +117,9 @@ struct YcbcrModelAndRange {
   VkSamplerYcbcrModelConversion model{VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY};
   VkSamplerYcbcrRange range{VK_SAMPLER_YCBCR_RANGE_ITU_FULL};
 
-  bool operator==(const YcbcrModelAndRange& other) const = default;
+  bool operator==(const YcbcrModelAndRange& other) const {
+    return model == other.model && range == other.range;
+  }
 };
 
 /// The model and range of an external-format sampler YCbCr conversion for a buffer with Android
