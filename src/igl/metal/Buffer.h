@@ -40,12 +40,13 @@ class Buffer : public IBuffer {
   [[nodiscard]] BufferDesc::BufferType getBufferType() const override;
 
   IGL_INLINE virtual id<MTLBuffer> get() {
-    return mtlBuffers_[0];
+    return mtlBuffer_;
   }
 
  protected:
   MTLResourceOptions resourceOptions_;
   std::vector<id<MTLBuffer>> mtlBuffers_;
+  id<MTLBuffer> mtlBuffer_;
   BufferDesc::BufferAPIHint requestedApiHints_;
   BufferDesc::BufferAPIHint acceptedApiHints_;
   BufferDesc::BufferType bufferType_;

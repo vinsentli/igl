@@ -817,6 +817,7 @@ bool DeviceFeatureSet::isFeatureSupported(DeviceFeatures feature) const {
   case DeviceFeatures::ShaderLibrary:
   case DeviceFeatures::BindBytes:
   case DeviceFeatures::ValidationLayersEnabled:
+  case DeviceFeatures::SeparateDepthStencilAttachments:
   case DeviceFeatures::MemorylessAttachments:
   case DeviceFeatures::MultiviewSubpasses:
     return false;
@@ -1531,14 +1532,18 @@ bool DeviceFeatureSet::hasExtension(Extensions extension) const {
 // NOLINTNEXTLINE(misc-no-recursion)
 bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   const uint64_t featureIndex = static_cast<uint64_t>(feature);
-  IGL_DEBUG_ASSERT(featureIndex < 64);
-  const uint64_t featureBit = 1ULL << featureIndex;
+  IGL_DEBUG_ASSERT(featureIndex < 128);
+  const size_t cacheWord = featureIndex / 64;
+  const uint64_t featureBit = 1ULL << (featureIndex % 64);
   bool supported = false;
-  if (loadCachedBit(featureCache_, featureCacheInitialized_, featureBit, supported)) {
+  if (loadCachedBit(
+          featureCache_[cacheWord], featureCacheInitialized_[cacheWord], featureBit, supported)) {
     return supported;
   }
-  return storeCachedBit(
-      featureCache_, featureCacheInitialized_, featureBit, isFeatureSupported(feature));
+  return storeCachedBit(featureCache_[cacheWord],
+                        featureCacheInitialized_[cacheWord],
+                        featureBit,
+                        isFeatureSupported(feature));
 }
 
 bool DeviceFeatureSet::hasInternalFeature(InternalFeatures feature) const {
@@ -1902,6 +1907,27 @@ bool DeviceFeatureSet::getFeatureLimits(DeviceFeatureLimits featureLimits, size_
       glContext_.getIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &tsize);
     }
     result = (size_t)tsize;
+    return true;
+  case DeviceFeatureLimits::MaxVertexUniformBlocks:
+    tsize = 0;
+    if (hasFeature(DeviceFeatures::UniformBlocks)) {
+      glContext_.getIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &tsize);
+    }
+    result = static_cast<size_t>(tsize);
+    return true;
+  case DeviceFeatureLimits::MaxUniformBufferBindings:
+    tsize = 0;
+    if (hasFeature(DeviceFeatures::UniformBlocks)) {
+      glContext_.getIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &tsize);
+    }
+    result = static_cast<size_t>(tsize);
+    return true;
+  case DeviceFeatureLimits::MaxShaderStorageBufferBindings:
+    tsize = 0;
+    if (hasFeature(DeviceFeatures::StorageBuffers)) {
+      glContext_.getIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &tsize);
+    }
+    result = static_cast<size_t>(tsize);
     return true;
   default:
     IGL_DEBUG_ABORT(

@@ -41,13 +41,15 @@ class DummyTexture : public ITexture {
     IGL_DEBUG_ASSERT_NOT_REACHED();
     return NULL;
   }
-  void generateMipmap(ICommandQueue& /* unused */,
-                      const TextureRangeDesc* IGL_NULLABLE /* unused */) const override {
+  Result generateMipmap(ICommandQueue& /* unused */,
+                        const TextureRangeDesc* IGL_NULLABLE /* unused */) const override {
     IGL_DEBUG_ASSERT_NOT_REACHED();
+    return Result();
   }
-  void generateMipmap(ICommandBuffer& /* unused */,
-                      const TextureRangeDesc* IGL_NULLABLE /* unused */) const override {
+  Result generateMipmap(ICommandBuffer& /* unused */,
+                        const TextureRangeDesc* IGL_NULLABLE /* unused */) const override {
     IGL_DEBUG_ASSERT_NOT_REACHED();
+    return Result();
   }
   [[nodiscard]] uint32_t getNumMipLevels() const override {
     IGL_DEBUG_ASSERT_NOT_REACHED();

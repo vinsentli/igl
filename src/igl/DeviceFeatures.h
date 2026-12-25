@@ -120,7 +120,7 @@ enum class DeviceFeatures {
   ShaderTextureLod,
   ShaderTextureLodExt,
   SRGB,
-  SRGBSwapchain,             
+  SRGBSwapchain,
   SRGBWriteControl,
   StandardDerivative,
   StandardDerivativeExt,
@@ -149,6 +149,7 @@ enum class DeviceFeatures {
   UpdateBuffer,
   //@tencent only 腾讯添加的统一放在后面，否则单元测试用例会失败。
   ProgramBinary,
+  SeparateDepthStencilAttachments,
   TextureCompressionAstc,
   TextureCompressionRuntime,
 };
@@ -210,6 +211,9 @@ enum class DeviceRequirement {
  * MaxVertexShaderStorageBlocks         Maximum number of SSBOs usable in a vertex shader
  * MaxFragmentShaderStorageBlocks       Maximum number of SSBOs usable in a fragment shader
  * MaxComputeShaderStorageBlocks        Maximum number of SSBOs usable in a compute shader
+ * MaxVertexUniformBlocks               Maximum number of uniform blocks usable in a vertex shader
+ * MaxUniformBufferBindings             Maximum number of UBO binding points
+ * MaxShaderStorageBufferBindings       Maximum number of SSBO binding points (binding 16 needs >= 17)
  */
 enum class DeviceFeatureLimits {
   BufferAlignment = 0,
@@ -237,11 +241,17 @@ enum class DeviceFeatureLimits {
   MaxDescriptorHeapSamplers,
   MaxDescriptorHeapRtvs,
   MaxDescriptorHeapDsvs,
-  //@tencent only 腾讯添加的统一放在后面，否则单元测试用例会失败。
+  //@tencent only >>>>>>> 腾讯添加的统一放在后面，否则单元测试用例会失败。
   MaxAnisotropicFiltering,
   MaxVertexShaderStorageBlocks,
   MaxFragmentShaderStorageBlocks,
   MaxComputeShaderStorageBlocks,
+  // 动态 CPU 页能力采集所需：顶点 uniform block 数、UBO/SSBO 总绑定点数。
+  // binding 16 合法性要求 MaxShaderStorageBufferBindings >= 17（ES 3.1 只保证 4）。
+  MaxVertexUniformBlocks,
+  MaxUniformBufferBindings,
+  MaxShaderStorageBufferBindings,
+  //@tencent only <<<<<<<
 };
 
 /**

@@ -291,6 +291,12 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
     return false;
   case DeviceFeatures::ProgramBinary:
     return false;
+  case DeviceFeatures::SeparateDepthStencilAttachments:
+#if IGL_PLATFORM_IOS_SIMULATOR
+    return false;
+#else
+    return gpuFamily_ >= 2;
+#endif
   case DeviceFeatures::TextureViews:
     return false;
   case DeviceFeatures::Timers:
@@ -409,6 +415,12 @@ bool DeviceFeatureSet::getFeatureLimits(DeviceFeatureLimits featureLimits, size_
   case DeviceFeatureLimits::MaxVertexShaderStorageBlocks:
   case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks:
   case DeviceFeatureLimits::MaxComputeShaderStorageBlocks:
+    result = 31;
+    return true;
+  case DeviceFeatureLimits::MaxVertexUniformBlocks:
+  case DeviceFeatureLimits::MaxUniformBufferBindings:
+  case DeviceFeatureLimits::MaxShaderStorageBufferBindings:
+    // Metal 参数表按绑定点索引，上限 31（IGL_BUFFER_BINDINGS_MAX）。
     result = 31;
     return true;
   case DeviceFeatureLimits::MaxDescriptorHeapCbvSrvUav:

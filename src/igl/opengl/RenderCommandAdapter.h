@@ -219,6 +219,7 @@ class RenderCommandAdapter final : public WithContext {
   bool subpassColorAttachmentsApplied_ = false;
 
   bool useVAO_ = false;
+  bool vaoBound_ = false;
 };
 } // namespace opengl
 } // namespace igl

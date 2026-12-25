@@ -157,23 +157,14 @@ void RenderCommandAdapter::setVertexBuffer(Buffer& buffer,
 }
 
 void RenderCommandAdapter::setIndexBuffer(Buffer& buffer, bool bindVAO) {
-#if IGL_OPENGL_ES
-  // 间接渲染(如glDrawElementsIndirect等)必须绑定一个非0的VAO，
-  // 且须将Vertex Buffer, Index Buffer, Indirect Buffer绑定到VAO上。
-  if (bindVAO) {
-    if (!IGL_DEBUG_VERIFY(activeVAO_)) {
-      return;
-    }
+  // 确保 VAO 在绑定索引缓冲区之前已经绑定
+  // 索引缓冲区绑定是 VAO 状态的一部分
+  // 只有 DrawElementsIndirect 开启 vao
+  if (bindVAO && activeVAO_) {
     activeVAO_->bind();
+    vaoBound_ = true;
   }
-#endif
   bindBufferWithShaderStorageBufferOverride(buffer, GL_ELEMENT_ARRAY_BUFFER);
-#if IGL_OPENGL_ES
-  if (bindVAO) {
-    IGL_DEBUG_ASSERT(activeVAO_);
-    activeVAO_->unbind();
-  }
-#endif
 }
 
 void RenderCommandAdapter::clearUniformBuffers() {
@@ -301,7 +292,7 @@ void RenderCommandAdapter::clearDependentResources(
     clearVertexTexture();
     clearFragmentTexture();
   }
-    
+
   if (curStateOpenGL && newStateOpenGL) {
     newStateOpenGL->savePrevPipelineStateAttributesLocations(*curStateOpenGL);
   }
@@ -357,12 +348,11 @@ void RenderCommandAdapter::drawArraysIndirect(GLenum mode,
                                               Buffer& indirectBuffer,
                                               const GLvoid* IGL_NULLABLE indirectBufferOffset) {
   IGL_PROFILER_FUNCTION();
-#if IGL_OPENGL_ES
-  if (!IGL_DEBUG_VERIFY(activeVAO_)) {
+  if (!activeVAO_) {
+    IGL_DEBUG_ASSERT(false);
     return;
   }
   activeVAO_->bind();
-#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::DrawArraysIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -371,9 +361,7 @@ void RenderCommandAdapter::drawArraysIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
-#if IGL_OPENGL_ES
   activeVAO_->unbind();
-#endif
 }
 
 void RenderCommandAdapter::drawArraysInstanced(GLenum mode,
@@ -419,12 +407,6 @@ void RenderCommandAdapter::drawElementsIndirect(GLenum mode,
                                                 Buffer& indirectBuffer,
                                                 const GLvoid* IGL_NULLABLE indirectBufferOffset) {
   IGL_PROFILER_FUNCTION();
-#if IGL_OPENGL_ES
-  if (!IGL_DEBUG_VERIFY(activeVAO_)) {
-    return;
-  }
-  activeVAO_->bind();
-#endif
   willDraw();
   if (getContext().deviceFeatures().hasFeature(DeviceFeatures::DrawIndexedIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -433,9 +415,6 @@ void RenderCommandAdapter::drawElementsIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
-#if IGL_OPENGL_ES
-  activeVAO_->unbind();
-#endif
 }
 
 void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
@@ -444,12 +423,6 @@ void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
                                                    GLsizei drawcount,
                                                    GLsizei stride) {
   IGL_PROFILER_FUNCTION();
-#if IGL_OPENGL_ES
-  if (!IGL_DEBUG_VERIFY(activeVAO_)) {
-    return;
-  }
-  activeVAO_->bind();
-#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::MultiDrawIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -459,9 +432,6 @@ void RenderCommandAdapter::multiDrawArraysIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
-#if IGL_OPENGL_ES
-  activeVAO_->unbind();
-#endif
 }
 
 void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
@@ -472,12 +442,6 @@ void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
                                                      GLsizei drawcount,
                                                      GLsizei stride) {
   IGL_PROFILER_FUNCTION();
-#if IGL_OPENGL_ES
-  if (!IGL_DEBUG_VERIFY(activeVAO_)) {
-    return;
-  }
-  activeVAO_->bind();
-#endif
   willDraw();
   if (getContext().deviceFeatures().hasInternalFeature(InternalFeatures::MultiDrawIndirect)) {
     bindBufferWithShaderStorageBufferOverride(indirectBuffer, GL_DRAW_INDIRECT_BUFFER);
@@ -487,9 +451,6 @@ void RenderCommandAdapter::multiDrawElementsIndirect(GLenum mode,
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
   }
   didDraw();
-#if IGL_OPENGL_ES
-  activeVAO_->unbind();
-#endif
 }
 
 void RenderCommandAdapter::endEncoding() {
@@ -505,6 +466,12 @@ void RenderCommandAdapter::endEncoding() {
   }
   if (pipelineState_) {
     unbindVertexAttributes();
+  }
+
+  // 清理 VAO 状态，避免影响后续渲染
+  if (vaoBound_ && activeVAO_) {
+    activeVAO_->unbind();
+    vaoBound_ = false;
   }
 
   pipelineState_ = nullptr;

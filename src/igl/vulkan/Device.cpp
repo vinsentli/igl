@@ -831,6 +831,8 @@ bool Device::hasFeatureInternal(DeviceFeatures feature) const {
   case DeviceFeatures::Texture2DArray:
   case DeviceFeatures::Texture3D:
     return true;
+  case DeviceFeatures::SeparateDepthStencilAttachments:
+    return false;  
   case DeviceFeatures::StorageBuffers:
     return true;
   case DeviceFeatures::ShaderTextureLod:
@@ -1045,6 +1047,15 @@ bool Device::getFeatureLimitsInternal(DeviceFeatureLimits featureLimits, size_t&
   case DeviceFeatureLimits::MaxVertexShaderStorageBlocks:
   case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks:
   case DeviceFeatureLimits::MaxComputeShaderStorageBlocks:
+    result = limits.maxPerStageDescriptorStorageBuffers;
+    return true;
+  case DeviceFeatureLimits::MaxVertexUniformBlocks:
+    result = limits.maxPerStageDescriptorUniformBuffers;
+    return true;
+  case DeviceFeatureLimits::MaxUniformBufferBindings:
+    result = limits.maxPerStageDescriptorUniformBuffers;
+    return true;
+  case DeviceFeatureLimits::MaxShaderStorageBufferBindings:
     result = limits.maxPerStageDescriptorStorageBuffers;
     return true;
   // D3D12-specific descriptor heap limits - not applicable to Vulkan

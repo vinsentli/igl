@@ -567,12 +567,12 @@ Result Texture::uploadInternal(TextureType /*type*/,
   const VkImageAspectFlags imageAspectFlags = texture_->imageView_.getVkImageAspectFlags();
 
   if (vulkanImage.getVkImageUsageFlags() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) {
-    ctx.stagingDevice_->imageDataHostCopy(vulkanImage, 
-                                          desc_.type, 
-                                          range, 
+    ctx.stagingDevice_->imageDataHostCopy(vulkanImage,
+                                          desc_.type,
+                                          range,
                                           getProperties(),
-                                          bytesPerRow, 
-                                          imageAspectFlags, 
+                                          bytesPerRow,
+                                          imageAspectFlags,
                                           data);
   } else {
     if (!ctx.stagingDevice_->imageData(vulkanImage,

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -379,8 +380,8 @@ class DeviceFeatureSet final {
       textureCapabilityCache_;
   mutable std::atomic<uint64_t> extensionCache_{0};
   mutable std::atomic<uint64_t> extensionCacheInitialized_{0};
-  mutable std::atomic<uint64_t> featureCache_{0};
-  mutable std::atomic<uint64_t> featureCacheInitialized_{0};
+  mutable std::array<std::atomic<uint64_t>, 2> featureCache_{};
+  mutable std::array<std::atomic<uint64_t>, 2> featureCacheInitialized_{};
   mutable std::atomic<uint32_t> internalFeatureCache_{0};
   mutable std::atomic<uint32_t> internalFeatureCacheInitialized_{0};
   mutable std::atomic<uint64_t> textureFeatureCache_{0};

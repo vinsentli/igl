@@ -159,6 +159,7 @@ bool DeviceFeatureSet::hasFeature(DeviceFeatures feature) const {
   case DeviceFeatures::SRGBWriteControl:
   case DeviceFeatures::StandardDerivativeExt:
   case DeviceFeatures::Subpasses:
+  case DeviceFeatures::SeparateDepthStencilAttachments:
   case DeviceFeatures::TextureArrayExt:
   case DeviceFeatures::TextureBindless:
   case DeviceFeatures::TextureExternalImage:
@@ -204,6 +205,13 @@ bool DeviceFeatureSet::getFeatureLimits(DeviceFeatureLimits featureLimits, size_
     return true;
   case DeviceFeatureLimits::MaxFragmentShaderStorageBlocks://@tencent
   case DeviceFeatureLimits::MaxComputeShaderStorageBlocks://@tencent
+    result = limits_.maxStorageBuffersPerShaderStage;
+    return true;
+  case DeviceFeatureLimits::MaxVertexUniformBlocks://@tencent
+  case DeviceFeatureLimits::MaxUniformBufferBindings://@tencent
+    result = limits_.maxUniformBuffersPerShaderStage;
+    return true;
+  case DeviceFeatureLimits::MaxShaderStorageBufferBindings://@tencent
     result = limits_.maxStorageBuffersPerShaderStage;
     return true;
   case DeviceFeatureLimits::MaxTextureDimension1D2D:
