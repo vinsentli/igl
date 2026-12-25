@@ -31,10 +31,10 @@ class TextureBufferBase : public Texture {
   void detachAsDepth(bool read) override;
   void attachAsStencil(const AttachmentParams& params) override;
   void detachAsStencil(bool read) override;
-  void generateMipmap(ICommandQueue& cmdQueue,
-                      const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
-  void generateMipmap(ICommandBuffer& cmdBuffer,
-                      const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
+  Result generateMipmap(ICommandQueue& cmdQueue,
+                        const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
+  Result generateMipmap(ICommandBuffer& cmdBuffer,
+                        const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
   [[nodiscard]] bool isRequiredGenerateMipmap() const override;
   [[nodiscard]] bool canAttachMultisampledRenderToTexture() const override;
 
@@ -67,7 +67,7 @@ class TextureBufferBase : public Texture {
   mutable bool mipmapsAreAvailableAndUploaded_ = false;
 
  protected:
-  void generateMipmap() const;
+  Result generateMipmap() const;
 
  private:
   // the GL ID for this texture

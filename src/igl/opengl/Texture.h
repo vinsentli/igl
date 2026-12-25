@@ -34,10 +34,10 @@ class Texture : public WithContext, public ITexture {
   [[nodiscard]] ResourceStorage getStorage() const override;
   [[nodiscard]] uint32_t getSamples() const override;
   [[nodiscard]] void* getMapMemoryAddress() const override;
-  void generateMipmap(ICommandQueue& cmdQueue,
-                      const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
-  void generateMipmap(ICommandBuffer& cmdBuffer,
-                      const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
+  Result generateMipmap(ICommandQueue& cmdQueue,
+                        const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
+  Result generateMipmap(ICommandBuffer& cmdBuffer,
+                        const TextureRangeDesc* IGL_NULLABLE range = nullptr) const override;
   [[nodiscard]] uint32_t getNumMipLevels() const override;
   [[nodiscard]] bool isRequiredGenerateMipmap() const override;
   [[nodiscard]] uint64_t getTextureId() const override;

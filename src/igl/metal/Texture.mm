@@ -471,7 +471,7 @@ uint32_t Texture::getNumMipLevels() const {
   return [get() mipmapLevelCount];
 }
 
-void Texture::generateMipmap(ICommandQueue& cmdQueue, const TextureRangeDesc* IGL_NULLABLE range) const {
+Result Texture::generateMipmap(ICommandQueue& cmdQueue, const TextureRangeDesc* IGL_NULLABLE range) const {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   if (range) {
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
@@ -484,11 +484,19 @@ void Texture::generateMipmap(ICommandQueue& cmdQueue, const TextureRangeDesc* IG
     if (mtlCmdBuffer) {
       generateMipmap(mtlCmdBuffer);
       [mtlCmdBuffer commit];
+      [mtlCmdBuffer waitUntilCompleted];
+      if (mtlCmdBuffer.status != MTLCommandBufferStatusCompleted) {
+        return Result{Result::Code::RuntimeError, "Generate mipmap command buffer failed"};
+      }
+    } else {
+      return Result{Result::Code::RuntimeError, "Failed to create generate mipmap command buffer"};
     }
   }
+  
+  return Result();
 }
 
-void Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* IGL_NULLABLE range) const {
+Result Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* IGL_NULLABLE range) const {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   if (range) {
     IGL_DEBUG_ASSERT_NOT_IMPLEMENTED();
@@ -498,6 +506,8 @@ void Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* 
     auto mtlCmdBuffer = static_cast<CommandBuffer&>(cmdBuffer).get();
     generateMipmap(mtlCmdBuffer);
   }
+  
+  return Result();
 }
 
 void Texture::generateMipmap(id<MTLCommandBuffer> cmdBuffer) const {

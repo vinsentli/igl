@@ -664,25 +664,28 @@ bool Texture::supportsUpload() const {
 // IGL_DEBUG_VERIFY early-returns; clang-tidy cannot model the macro, so the
 // nullable-dereference findings in these two overloads are false positives.
 // NOLINTBEGIN(facebook-hte-NullableDereference)
-void Texture::generateMipmap(ICommandQueue& /* unused */,
-                             const TextureRangeDesc* IGL_NULLABLE range) const {
+Result Texture::generateMipmap(ICommandQueue& /* unused */,
+                               const TextureRangeDesc* IGL_NULLABLE range) const {
   if (IGL_DEBUG_VERIFY(texture_) && desc_.numMipLevels > 1) {
     const auto& ctx = device_.getVulkanContext();
     if (!IGL_DEBUG_VERIFY(ctx.immediate_)) {
-      return;
+      return Result(Result::Code::RuntimeError, "ctx.immediate_ is null");
     }
     const auto& wrapper = ctx.immediate_->acquire();
-    logMipmapFailure(
-        texture_->image.generateMipmap(wrapper.cmdBuf, range ? *range : desc_.asRange()));
+    Result result =
+            texture_->image.generateMipmap(wrapper.cmdBuf, range ? *range : desc_.asRange());
+    logMipmapFailure(result);
     // The wrapper owns a command buffer that was handed out by acquire(); submit it even when mip
     // generation bailed out, otherwise the immediate commands pool never reclaims it.
     ctx.immediate_->submit(wrapper);
+    return result;
   }
+  return Result();
 }
 
-void Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* range) const {
+Result Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* range) const {
   if (!IGL_DEBUG_VERIFY(texture_)) {
-    return;
+    return Result(Result::Code::RuntimeError, "texture_ is null");
   }
 
   auto& vkCmdBuffer = static_cast<CommandBuffer&>(cmdBuffer);
@@ -690,17 +693,20 @@ void Texture::generateMipmap(ICommandBuffer& cmdBuffer, const TextureRangeDesc* 
   if (vkCmdBuffer.isReusable()) {
     // null while the current slot holds a recording, or once the recording of the slot failed
     if (cmdBuf == VK_NULL_HANDLE) {
-      return;
+      return Result(Result::Code::RuntimeError, "cmdBuf is VK_NULL_HANDLE");
     }
     // the mipmaps of a UNORM image with sRGB views go through a scratch image that this call owns
     if (texture_->image.isSrgbMutableFormat_) {
-      vkCmdBuffer.failRecording(Result(Result::Code::Unsupported,
-                                       "A reusable command buffer cannot generate the mipmaps of "
-                                       "a UNORM image with sRGB views"));
-      return;
+      Result result(Result::Code::Unsupported,
+                    "A reusable command buffer cannot generate the mipmaps of "
+                    "a UNORM image with sRGB views");
+      vkCmdBuffer.failRecording(result);
+      return result;
     }
   }
-  logMipmapFailure(texture_->image.generateMipmap(cmdBuf, range ? *range : desc_.asRange()));
+  Result result = texture_->image.generateMipmap(cmdBuf, range ? *range : desc_.asRange());
+  logMipmapFailure(result);
+  return result;
 }
 // NOLINTEND(facebook-hte-NullableDereference)
 

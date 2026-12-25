@@ -919,9 +919,11 @@ class ITexture : public ITrackedResource<ITexture>, public base::IAttachmentInte
    * parameters in the TextureRangeDesc structure are supported for mipmap generation. For example,
    * the x, y, z offsets and the dimensions are not used by this function. Also, not all
    * implementations support generating a subset of miplevels for an image (OpenGL, for example)
+   *
+   * @return Result  A flag for the result of operation
    */
-  virtual void generateMipmap(ICommandQueue& cmdQueue,
-                              const TextureRangeDesc* IGL_NULLABLE range = nullptr) const = 0;
+  virtual Result generateMipmap(ICommandQueue& cmdQueue,
+                                const TextureRangeDesc* IGL_NULLABLE range = nullptr) const = 0;
   /**
    * @brief Generates mipmap command using an existing command buffer
    * @param range The texture range descriptor containing the extents of the image to generate
@@ -930,9 +932,11 @@ class ITexture : public ITrackedResource<ITexture>, public base::IAttachmentInte
    * the x, y, z offsets and the dimensions are not used by this function. Also, not all
    * implementations support generating a subset of miplevels for an image (OpenGL, for example)
    * @param cmdBuffer A command buffer that is generated from an ICommandQueue.
+   *
+   * @return Result  A flag for the result of operation
    */
-  virtual void generateMipmap(ICommandBuffer& cmdBuffer,
-                              const TextureRangeDesc* IGL_NULLABLE range = nullptr) const = 0;
+  virtual Result generateMipmap(ICommandBuffer& cmdBuffer,
+                                const TextureRangeDesc* IGL_NULLABLE range = nullptr) const = 0;
 
   /**
    * @brief Returns the number of mipmap levels

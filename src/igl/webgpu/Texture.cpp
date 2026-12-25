@@ -609,30 +609,31 @@ Result Texture::submitMipmaps(const TextureRangeDesc* IGL_NULLABLE range) const 
   return result.isOk() ? validation : result;
 }
 
-void Texture::generateMipmap(ICommandQueue& /*cmdQueue*/,
-                             const TextureRangeDesc* IGL_NULLABLE range) const {
+Result Texture::generateMipmap(ICommandQueue& /*cmdQueue*/,
+                               const TextureRangeDesc* IGL_NULLABLE range) const {
   IGL_PROFILER_FUNCTION();
   const Result result = submitMipmaps(range);
   if (!result.isOk()) {
     IGL_LOG_ERROR("generateMipmap(): %s\n", result.message.c_str());
   }
+  return result;
 }
 
-void Texture::generateMipmap(ICommandBuffer& cmdBuffer,
-                             const TextureRangeDesc* IGL_NULLABLE range) const {
+Result Texture::generateMipmap(ICommandBuffer& cmdBuffer,
+                               const TextureRangeDesc* IGL_NULLABLE range) const {
   IGL_PROFILER_FUNCTION();
   auto& commandBuffer = static_cast<CommandBuffer&>(cmdBuffer);
   WGPUCommandEncoder encoder = commandBuffer.getWGPUCommandEncoder();
   if (encoder == nullptr) {
-    IGL_LOG_ERROR("generateMipmap(): the command buffer was already submitted\n");
-    return;
+    return Result(Result::Code::RuntimeError, "generateMipmap(): the command buffer was already submitted\n");
   }
   const Result result = encodeMipmaps(encoder, range);
   if (!result.isOk()) {
     IGL_LOG_ERROR("generateMipmap(): %s\n", result.message.c_str());
-    return;
+    return result;
   }
   recordUse(commandBuffer.getSerial());
+  return result;
 }
 
 bool Texture::supportsUpload() const {

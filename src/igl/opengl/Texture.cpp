@@ -34,14 +34,16 @@ void* Texture::getMapMemoryAddress() const {
   return NULL;
 }
 
-void Texture::generateMipmap(ICommandQueue& /* unused */,
-                             const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
+Result Texture::generateMipmap(ICommandQueue& /* unused */,
+                               const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
   IGL_DEBUG_ABORT("Can only generate mipmap for R/W texture (eg. TextureBuffer).");
+  return Result();
 }
 
-void Texture::generateMipmap(ICommandBuffer& /* unused */,
-                             const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
+Result Texture::generateMipmap(ICommandBuffer& /* unused */,
+                               const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
   IGL_DEBUG_ABORT("Can only generate mipmap for R/W texture (eg. TextureBuffer).");
+  return Result();
 }
 
 uint32_t Texture::getNumMipLevels() const {

@@ -174,21 +174,22 @@ void TextureBufferBase::setMaxMipLevel() const {
   }
 }
 
-void TextureBufferBase::generateMipmap(ICommandQueue& /* unused */,
-                                       const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
-  generateMipmap();
+Result TextureBufferBase::generateMipmap(ICommandQueue& /* unused */,
+                                         const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
+  return generateMipmap();
 }
 
-void TextureBufferBase::generateMipmap(ICommandBuffer& /* unused */,
-                                       const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
-  generateMipmap();
+Result TextureBufferBase::generateMipmap(ICommandBuffer& /* unused */,
+                                         const TextureRangeDesc* IGL_NULLABLE /* unused */) const {
+  return generateMipmap();
 }
 
-void TextureBufferBase::generateMipmap() const {
+Result TextureBufferBase::generateMipmap() const {
   IGL_PROFILER_FUNCTION_COLOR(IGL_PROFILER_COLOR_CREATE);
   getContext().bindTexture(getTarget(), getId());
   setMaxMipLevel();
   getContext().generateMipmap(getTarget());
+  return Result();
 }
 
 bool TextureBufferBase::isRequiredGenerateMipmap() const {

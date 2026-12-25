@@ -49,11 +49,15 @@ class FakeTexture final : public ITexture {
     return samples_;
   }
 
-  void generateMipmap(ICommandQueue& /*cmdQueue*/,
-                      const TextureRangeDesc* /*range*/) const override {}
+  Result generateMipmap(ICommandQueue& /*cmdQueue*/,
+                        const TextureRangeDesc* /*range*/) const override {
+    return Result();                      
+  }
 
-  void generateMipmap(ICommandBuffer& /*cmdBuffer*/,
-                      const TextureRangeDesc* /*range*/) const override {}
+  Result generateMipmap(ICommandBuffer& /*cmdBuffer*/,
+                        const TextureRangeDesc* /*range*/) const override {
+    return Result();                      
+  }
 
   [[nodiscard]] uint32_t getNumMipLevels() const override {
     return 1;
